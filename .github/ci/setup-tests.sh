@@ -319,6 +319,7 @@ case_rc_wiring() {
   [ "$(count_in "$HOME/.profile" "export FROM_PROFILE=yes")" -eq 1 ] || fail ".profile lost its own line"
   [ "$(count_in "$HOME/.profile" "shellenv")" -eq 0 ] || fail "a brew line was written although AGENTIC_BREW_PATHS is empty"
   out="$SB/login.out"
+  # shellcheck disable=SC2016  # $FROM_PROFILE is for the inner login shell to expand
   env -i HOME="$HOME" PATH="$PATH" SHELL=/bin/bash bash -lc 'echo "FP=$FROM_PROFILE"; type -t wt' > "$out" 2>&1 || true
   grep -qx 'FP=yes' "$out" || fail "bash -l no longer sees the export from .profile:
 $(cat "$out")"
