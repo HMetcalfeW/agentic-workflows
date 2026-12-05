@@ -1,0 +1,130 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: shellcheck
+        run: shellcheck -s bash bootstrap.sh scripts/*.sh .github/ci/*.sh shell/agentic.sh
+
+      - name: JSON files parse
+        run: |
+          jq -e . claude/settings.json >/dev/null
+          jq -e . .claude-plugin/plugin.json >/dev/null
+
+      - name: No raw-prefix globs in allow rules
+        run: |
+          bad=$(jq -r '.permissions.allow[] | select(test("[^ ]\\*\\)$"))' claude/settings.json)
+          if [ -n "$bad" ]; then
+            echo "allow rules ending in a raw-prefix glob (use 'cmd' plus 'cmd *' instead):" >&2
+            echo "$bad" >&2
+            exit 1
+          fi
+
+      - name: No duplicate permission rules
+        run: |
+          dups=$(jq -r '[.permissions.allow[], .permissions.ask[], .permissions.deny[]]
+            | group_by(.) | map(select(length > 1) | .[0]) | .[]' claude/settings.json)
+          if [ -n "$dups" ]; then
+            echo "rules duplicated across allow/ask/deny:" >&2
+            echo "$dups" >&2
+            exit 1
+          fi
+
+  # Each step is one case of .github/ci/setup-tests.sh: its own throwaway HOME and a stub
+  # `claude` on PATH, so the remote installer never runs. Locally: bash .github/ci/setup-tests.sh <case>
+  setup:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install zsh if missing
+        run: |
+          if ! command -v zsh >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y zsh
+          fi
+          zsh --version
+
+      - name: Report bash versions
+        run: |
+          echo "first on PATH: $(command -v bash) - $(bash --version | head -1)"
+          echo "/bin/bash: $(/bin/bash --version | head -1)"
+
+      - name: Fresh HOME, bash - install, then a no-op rerun
+        run: bash .github/ci/setup-tests.sh fresh-bash
+
+      - name: Fresh HOME, zsh - install, then a no-op rerun
+        run: bash .github/ci/setup-tests.sh fresh-zsh
+
+      # /bin/bash is 3.2 on macOS runners and 5.x on ubuntu
+      - name: Fresh and migration runs under /bin/bash
+        run: bash .github/ci/setup-tests.sh bin-bash
+
+      - name: Migrate retired permission rules, keep user settings
+        run: bash .github/ci/setup-tests.sh migration
+
+      - name: Shell rc wiring (.profile, .bash_login, moved clone, brew line)
+        run: bash .github/ci/setup-tests.sh rc-wiring
+
+      - name: Doctor catches wrong, replaced and dangling links
+        run: bash .github/ci/setup-tests.sh doctor-links
+
+      - name: User-owned rules warn, retired rules fail and migrate
+        run: bash .github/ci/setup-tests.sh user-rules
+
+      - name: Leftover *.bak-* entries are warned about and parked
+        run: bash .github/ci/setup-tests.sh legacy-backups
+
+      - name: Bootstrap never writes through the repo
+        run: bash .github/ci/setup-tests.sh repo-guards
+
+      - name: Invalid settings.json stops bootstrap untouched
+        run: bash .github/ci/setup-tests.sh invalid-settings
+
+      - name: HEAD-era migration, retired deny rules
+        run: bash .github/ci/setup-tests.sh head-migration
+
+      - name: CLAUDE_DIR with .. through a missing directory is refused
+        run: bash .github/ci/setup-tests.sh nonexistent-dotdot
+
+      - name: One checkout reached through two path spellings
+        run: bash .github/ci/setup-tests.sh repo-spellings
+
+      - name: Hard links to repo files are refused
+        run: bash .github/ci/setup-tests.sh hardlinks
+
+      - name: rc backup before rewrite, NUL bytes left alone
+        run: bash .github/ci/setup-tests.sh rc-safety
+
+      - name: Malformed permissions stop bootstrap and fail doctor
+        run: bash .github/ci/setup-tests.sh permission-shapes
+
+      - name: brew bundle runs with --no-upgrade
+        run: bash .github/ci/setup-tests.sh brew-bundle
+
+      - name: Negative cases (bad flag, no jq, symlink into repo, repointed link)
+        run: bash .github/ci/setup-tests.sh negative
+
+      - name: Source shell/agentic.sh under bash and zsh
+        run: bash .github/ci/setup-tests.sh shell-source

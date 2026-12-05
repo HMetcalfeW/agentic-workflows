@@ -3,3 +3,4 @@ evals/results/
 # fixture build caches (scaffolded Go modules pin GOCACHE inside the workspace)
 .gocache/
 .DS_Store
+*.bak-*

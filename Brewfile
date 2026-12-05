@@ -1,5 +1,5 @@
-# Tools agentic workflows lean on. Works with Homebrew on macOS and Linux.
-# Apply with: brew bundle --file=Brewfile   (bootstrap.sh does this for you)
+# Tools the agentic workflows use, for Homebrew on macOS and Linux.
+# Install with: brew bundle install --no-upgrade --file=Brewfile (bootstrap.sh does it for you)
 
 # core
 brew "git"
@@ -7,7 +7,7 @@ brew "gh"
 brew "jq"
 brew "gnupg"
 
-# fast search and navigation: agents use rg/fd constantly
+# search and navigation: agents use rg and fd constantly
 brew "ripgrep"
 brew "fd"
 brew "fzf"
@@ -21,14 +21,14 @@ brew "direnv"
 brew "mise"        # one version manager for node, go, python, ...
 brew "uv"          # fast python envs and tools
 brew "go"
-brew "node@22"
+brew "node"        # pin versions with mise
 
 # language servers (used by the gopls/typescript/pyright Claude plugins)
 brew "gopls"
 brew "typescript-language-server"
 brew "pyright"
 
-# quality gates agents run
+# gates agents run
 brew "pre-commit"
 brew "shellcheck"
 brew "golangci-lint"
@@ -36,5 +36,5 @@ brew "golangci-lint"
 if OS.mac?
   brew "pinentry-mac"   # GPG signing prompts on macOS
 end
-# Docker is deliberately not here: its cask needs sudo and adopts an existing Docker.app.
+# Docker is left out on purpose: its cask needs sudo and takes over an existing Docker.app.
 # Install Docker Desktop, Colima or OrbStack yourself.

@@ -1,0 +1,28 @@
+{
+  "allow": [
+    "Bash(git status*)",
+    "Bash(git diff*)",
+    "Bash(git log*)",
+    "Bash(git show*)",
+    "Bash(git branch*)",
+    "Bash(git worktree*)",
+    "Bash(git add*)",
+    "Bash(ls*)",
+    "Bash(tree*)",
+    "Bash(gh pr view*)",
+    "Bash(gh pr list*)",
+    "Bash(gh pr diff*)",
+    "Bash(gh pr checks*)",
+    "Bash(gh issue view*)",
+    "Bash(make test*)",
+    "Bash(make lint*)",
+    "Bash(go test*)",
+    "Bash(go vet*)",
+    "Bash(go build*)"
+  ],
+  "ask": [],
+  "deny": [
+    "Bash(rm -rf /*)",
+    "Bash(rm -rf ~*)"
+  ]
+}

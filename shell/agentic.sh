@@ -1,11 +1,20 @@
-# Source from ~/.zshrc or ~/.bashrc:  source /path/to/agentic-workflows/shell/agentic.sh
-# Safe to source repeatedly. Defines only functions and aliases.
+# Source this from your shell rc (bootstrap.sh adds the line):
+#   source /path/to/agentic-workflows/shell/agentic.sh
+# zsh and bash only; other shells get nothing. Safe to source twice.
 
-command -v direnv >/dev/null 2>&1 && eval "$(direnv hook "$(basename "${SHELL:-zsh}")")"
-command -v mise   >/dev/null 2>&1 && eval "$(mise activate "$(basename "${SHELL:-zsh}")")"
+# hook direnv and mise for the running shell, not $SHELL (the login shell can differ)
+if [ -n "${ZSH_VERSION:-}" ]; then
+  command -v direnv >/dev/null 2>&1 && eval "$(direnv hook zsh)"
+  command -v mise   >/dev/null 2>&1 && eval "$(mise activate zsh)"
+elif [ -n "${BASH_VERSION:-}" ]; then
+  command -v direnv >/dev/null 2>&1 && eval "$(direnv hook bash)"
+  command -v mise   >/dev/null 2>&1 && eval "$(mise activate bash)"
+else
+  return 0 2>/dev/null
+fi
 
-# wt <branch> [base]  create (or reuse) a worktree at ../<repo>-wt/<branch> and cd into it.
-# One worktree per agent keeps parallel sessions from stepping on each other.
+# wt <branch> [base]: create or reuse a worktree at ../<repo>-wt/<branch> and cd into it.
+# One worktree per agent keeps parallel sessions apart.
 wt() {
   [ -n "$1" ] || { echo "usage: wt <branch> [base]" >&2; return 2; }
   local root repo dir
@@ -22,7 +31,7 @@ wt() {
   cd "$dir" || return
 }
 
-# wtl: list worktrees.   wtrm <branch>: remove one (refuses if dirty).
+# wtl lists worktrees; wtrm <branch> removes one (git refuses if it is dirty).
 wtl()  { git worktree list; }
 wtrm() {
   [ -n "$1" ] || { echo "usage: wtrm <branch>" >&2; return 2; }
@@ -32,6 +41,5 @@ wtrm() {
   git worktree remove "$(dirname "$root")/${repo}-wt/${1//\//-}"
 }
 
-# cc: claude in the current dir.  ccp: print-mode one-shot, e.g.  ccp "summarise this repo"
-alias cc='claude'
+# ccp runs claude in one-shot print mode, e.g. ccp "summarise this repo"
 ccp() { claude -p "$@"; }

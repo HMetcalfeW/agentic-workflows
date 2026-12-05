@@ -309,4 +309,4 @@ Cost logic: with Haiku 5.5 at 1/20 of Sonnet and 1/40 of Opus, a mis-route to Ha
 - Agent-as-a-Judge 97% cost/time savings figures (not in abstract).
 - Haiku 5.5 "17% leaked-answer use" (third-party summary of the system card).
 
-Local extracted texts, if the parent wants to grep further: `/private/tmp/claude-501/-Users-hunter-Projects-cartographer/457f7ab6-a6a5-435b-9426-83e263a5f1d8/scratchpad/haiku55/card.txt`, `/private/tmp/claude-501/-Users-hunter-Projects-cartographer/457f7ab6-a6a5-435b-9426-83e263a5f1d8/scratchpad/sonnet55/card.txt`, `/private/tmp/claude-501/-Users-hunter-Projects-cartographer/457f7ab6-a6a5-435b-9426-83e263a5f1d8/scratchpad/haiku45/card.txt`.
+Local extracted texts, if the parent wants to grep further: `<scratch>/haiku55/card.txt`, `<scratch>/sonnet55/card.txt`, `<scratch>/haiku45/card.txt`.
