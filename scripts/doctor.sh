@@ -1,14 +1,24 @@
 #!/usr/bin/env bash
 # Check that this machine matches the repo: tools, Claude config links and settings,
-# shell rc.
+# Codex config (when codex is installed), shell rc.
 #   scripts/doctor.sh [--skip-tools]
 # --skip-tools leaves out the checks that depend on the machine (tools, claude version,
-# plugins, git signing, gh auth). Exits 1 if any check prints FAIL; warnings never fail.
+# plugins, git signing, gh auth). The Codex checks still run when codex is installed.
+# Exits 1 if any check prints FAIL; warnings never fail.
+#
+# CODEX_HOME      Codex config directory (default ~/.codex), as bootstrap.sh reads it.
+# AGENTIC_CODEX   test only: path of the codex binary instead of the PATH lookup; empty
+#                 means codex is not installed.
 set -u
 # same canonical path as bootstrap.sh: the builtin `pwd -P` keeps the case it was given
 canon_dir() { (cd -P "$1" 2>/dev/null && { /bin/pwd -P 2>/dev/null || pwd -P; }); }
 REPO="$(canon_dir "$(dirname "${BASH_SOURCE[0]}")/..")"
 CLAUDE_DIR="${CLAUDE_DIR:-$HOME/.claude}"
+CODEX_DIR="${CODEX_HOME:-$HOME/.codex}"
+CODEX_DIR=${CODEX_DIR%/}
+# same rule as bootstrap.sh: ~ for the default location, the full path otherwise
+CODEX_CMD_DIR=""
+[ "$CODEX_DIR" = "$HOME/.codex" ] || CODEX_CMD_DIR=$CODEX_DIR
 SKIP_TOOLS=0
 # permissions must be an object of string arrays, or the checks below cannot read it
 # shellcheck disable=SC2016  # jq variables, not shell ones
@@ -18,13 +28,15 @@ fail=0
 ok()   { printf '  ok    %s\n' "$1"; }
 bad()  { printf '  FAIL  %s\n' "$1"; fail=1; }
 warn() { printf '  warn  %s\n' "$1"; }
+info() { printf '  info  %s\n' "$1"; }
 
 usage() {
   cat <<'EOF'
 Usage: doctor.sh [--skip-tools] [-h|--help]
 
   --skip-tools  skip the tool, claude version, plugin, gh auth and git signing
-                checks (they depend on the machine, not on this repo)
+                checks (they depend on the machine, not on this repo). The Codex
+                checks run whenever codex is installed.
   -h, --help    show this help
 
 Exits 1 if any check FAILs; warnings do not change the exit code.
@@ -128,6 +140,15 @@ check_link() {
   fi
 }
 
+# codex_bin: prints the codex path, or nothing (same lookup as bootstrap.sh)
+codex_bin() {
+  if [ -n "${AGENTIC_CODEX+set}" ]; then
+    if [ -n "$AGENTIC_CODEX" ] && [ -x "$AGENTIC_CODEX" ]; then printf '%s\n' "$AGENTIC_CODEX"; fi
+    return 0
+  fi
+  command -v codex 2>/dev/null || true
+}
+
 # "retired": rules in allow, ask or deny that retired-permissions.json drops and the repo
 # no longer ships. "glob": the remaining Bash(...x*) rules in allow, which may be the
 # user's own. Rules for other tools (Read(...) and so on) are never listed.
@@ -214,6 +235,160 @@ check_leftover_backups() {
   if [ "$found" = 0 ]; then ok "no leftover *.bak-* in skills/ or agents/"; fi
 }
 
+# check_copy <label> <installed> <source> <exec|plain>: bootstrap.sh installs these as
+# regular files, so a link, a missing file or different content all FAIL
+check_copy() {
+  local label=$1 path=$2 src=$3 mode=$4
+  if [ -L "$path" ]; then
+    bad "$label is a link, expected a copy of $src (run ./bootstrap.sh)"
+  elif [ ! -f "$path" ]; then
+    bad "$label is missing: $path (run ./bootstrap.sh)"
+  elif ! cmp -s "$src" "$path"; then
+    bad "$label differs from $src (run ./bootstrap.sh)"
+  elif [ "$mode" = exec ] && [ ! -x "$path" ]; then
+    bad "$path is not executable (run ./bootstrap.sh)"
+  else
+    ok "$label"
+  fi
+}
+
+# Everything bootstrap.sh installs for Codex; the same targets as plan_codex there.
+check_codex_links() {
+  local s a n d="$CODEX_DIR"
+  check_link "codex AGENTS.md" "$d/AGENTS.md" "$REPO/claude/CLAUDE.md"
+  for s in "$REPO"/codex/skills/*/; do
+    n=$(basename "$s")
+    check_link "codex skill $n" "$HOME/.agents/skills/$n" "$REPO/codex/skills/$n"
+  done
+  for a in "$REPO"/codex/agents/*.toml; do
+    n=$(basename "$a" .toml)
+    check_link "codex agent $n" "$d/agents/$n.toml" "$REPO/codex/agents/$n.toml"
+  done
+  check_copy "codex rules" "$d/rules/agentic.rules" "$REPO/codex/rules/agentic.rules" plain
+  check_copy "codex hook strip-attribution" "$d/hooks/strip-attribution" "$REPO/codex/hooks/strip-attribution" exec
+}
+
+check_codex_generated() {
+  local out
+  if ! has_cmd python3; then
+    warn "python3 missing: skipping the check that generated Codex files are current"
+    return 0
+  fi
+  if out=$(python3 "$REPO/scripts/gen-codex.py" --check 2>&1); then
+    ok "generated Codex agents and skills are current"
+  else
+    bad "generated Codex files differ from their sources (run python3 $REPO/scripts/gen-codex.py)"
+    printf '%s\n' "$out" | head -10 | sed 's/^/          /'
+  fi
+}
+
+# the block between the markers must equal codex/config.block.toml
+check_codex_config() {
+  local f="$CODEX_DIR/config.toml" blk="$REPO/codex/config.block.toml" have
+  if ! grep -qxF '# >>> agentic-workflows >>>' "$f" 2>/dev/null; then
+    warn "$f has no agentic-workflows block (run ./bootstrap.sh)"
+    return 0
+  fi
+  have=$(awk '/^# <<< agentic-workflows <<<\r?$/{f=0} f{print} /^# >>> agentic-workflows >>>\r?$/{f=1}' "$f")
+  [ "$have" = "$(cat "$blk")" ]
+  report warn "config.toml agentic-workflows block is current" "$f agentic-workflows block is outdated (run ./bootstrap.sh)"
+}
+
+# every command in the fragment (with ~/.codex/ replaced when CODEX_HOME is set) must appear
+# in hooks.json; a leading ~ counts as $HOME
+check_codex_hooks() {
+  local f="$CODEX_DIR/hooks.json" frag="$REPO/codex/hooks/hooks.fragment.json"
+  if ! has_cmd jq; then
+    warn "jq missing: skipping the Codex hooks.json check"
+    return 0
+  fi
+  jq -e --arg home "$HOME" --arg cdir "$CODEX_CMD_DIR" --slurpfile frag "$frag" '
+    def norm: if startswith("~/") then $home + .[1:] else . end;
+    def place: if $cdir != "" and startswith("~/.codex/") then $cdir + .[8:] else . end;
+    [(.hooks // {})[][]?.hooks[]?.command // empty | norm] as $have
+    | [$frag[0].hooks[][].hooks[].command | place | norm] | all(. as $w | $have | any(. == $w))
+  ' "$f" >/dev/null 2>&1
+  report warn "hooks.json runs the attribution hook" "$f lacks the strip-attribution hook (run ./bootstrap.sh)"
+}
+
+# dir_sig <dir>: one line per entry, so two directories match when their names, link
+# targets and file contents match (the same function is in bootstrap.sh)
+dir_sig() {
+  local p
+  (cd "$1" && find . -mindepth 1 | LC_ALL=C sort | while IFS= read -r p; do
+    if [ -L "$p" ]; then printf '%s -> %s\n' "$p" "$(readlink "$p")"
+    elif [ -d "$p" ]; then printf '%s/\n' "$p"
+    else printf '%s %s\n' "$p" "$(cksum < "$p")"; fi
+  done)
+}
+
+# The global core.hooksPath is opt-in (bootstrap.sh --git-hooks). Unset or someone else's is
+# only information. Pointing at our copy is checked hard: git silently skips a hooks
+# directory that is missing, so every repo's own hooks would stop running.
+check_codex_git_hooks() {
+  local want="$CODEX_DIR/git-hooks" src="$REPO/codex/git-hooks" cur
+  if ! has_cmd git; then
+    warn "git missing: skipping the core.hooksPath check"
+    return 0
+  fi
+  cur=$(cd / && git config --get --type=path core.hooksPath 2>/dev/null)
+  if [ -z "$cur" ]; then
+    info "git core.hooksPath is unset; Codex attribution is not stripped from commit messages (opt in: ./bootstrap.sh --git-hooks)"
+    return 0
+  fi
+  if [ "$cur" != "$want" ] && ! { [ -d "$cur" ] && [ -d "$want" ] && [ "$cur" -ef "$want" ]; }; then
+    case "$cur" in
+      */codex/git-hooks)
+        if [ ! -x "$cur/_dispatch" ]; then
+          bad "git core.hooksPath points at $cur, which no longer has _dispatch (a moved or deleted checkout?), so no git hook runs in any repo (git config --global --unset core.hooksPath, then ./bootstrap.sh --git-hooks)"
+          return 0
+        fi
+        ;;
+    esac
+    info "git core.hooksPath is '$cur', not managed here (see docs/codex.md to chain)"
+    return 0
+  fi
+  if [ ! -d "$cur" ] || [ ! -x "$cur/_dispatch" ]; then
+    bad "git core.hooksPath points at $cur but it or its _dispatch is missing, so no git hook runs in any repo (run ./bootstrap.sh --git-hooks, or git config --global --unset core.hooksPath)"
+  elif [ "$(dir_sig "$src")" != "$(dir_sig "$cur")" ]; then
+    bad "git hooks copy $cur differs from $src (run ./bootstrap.sh)"
+  else
+    ok "git core.hooksPath is $cur and matches codex/git-hooks"
+  fi
+}
+
+# codex must read the rules and forbid rm -rf /; a warning only, since codex versions differ
+check_codex_execpolicy() {
+  local codex=$1 rules="$CODEX_DIR/rules/agentic.rules" out
+  [ -e "$rules" ] || return 0
+  if ! out=$("$codex" execpolicy check --rules "$rules" -- rm -rf / 2>&1); then
+    warn "codex execpolicy check failed: skipping the rules check"
+    return 0
+  fi
+  # not via report: the substitution in its arguments would reset the status it reads
+  if printf '%s' "$out" | grep -Eq '"decision" *: *"forbidden" *}[[:space:]]*$'; then
+    ok "codex rules forbid rm -rf /"
+  else
+    warn "codex rules did not forbid rm -rf / (output: $(printf '%s' "$out" | head -c 200))"
+  fi
+}
+
+check_codex() {
+  local codex
+  echo "codex ($CODEX_DIR)"
+  codex=$(codex_bin)
+  if [ -z "$codex" ]; then
+    warn "codex not on PATH: skipping codex checks"
+    return 0
+  fi
+  check_codex_links
+  check_codex_generated
+  check_codex_config
+  check_codex_hooks
+  check_codex_git_hooks
+  check_codex_execpolicy "$codex"
+}
+
 # picks the rc the same way bootstrap.sh does
 check_shell_rc() {
   local line shell_name rc="" c
@@ -255,6 +430,7 @@ if [ "$SKIP_TOOLS" = 0 ]; then
   check_plugins
 fi
 check_claude_config
+check_codex
 check_shell_rc
 if [ "$SKIP_TOOLS" = 0 ]; then
   check_git

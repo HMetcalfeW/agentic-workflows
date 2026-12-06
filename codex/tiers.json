@@ -1,0 +1,53 @@
+{
+  "_note": "Single source for Codex models and reasoning efforts. scripts/gen-codex.py reads this to write codex/agents/*.toml and to fill model names into codex/skills/*. Tier policy: fable and opus for design, research and review; sonnet for implementation; haiku for narrow, checkable work. A role's tier must match the model: in agents/<role>.md. Models come from `codex debug models`; efforts are low, medium, high, xhigh, max, ultra (gpt-6-luna stops at max).",
+  "tiers": {
+    "fable": {
+      "model": "gpt-6.2-astra",
+      "why": "Described as the most capable model for complex coding and professional work."
+    },
+    "opus": {
+      "model": "gpt-6.2-astra",
+      "why": "Same model as fable; Codex has no stronger one."
+    },
+    "sonnet": {
+      "model": "gpt-6.2-sol",
+      "why": "Described as the fast go-to model for coding and everyday work."
+    },
+    "haiku": {
+      "model": "gpt-6-luna",
+      "why": "Current-generation fast, affordable model for easier tasks; gpt-5.6-luna is legacy."
+    }
+  },
+  "roles": {
+    "architect": {
+      "tier": "fable",
+      "effort": "high",
+      "why": "Design and work-package cutting need the strongest model; high matches the Claude setting."
+    },
+    "reviewer": {
+      "tier": "opus",
+      "effort": "high",
+      "why": "Independent review traces logic and edge cases; Codex docs name reviewers as the case for high."
+    },
+    "builder": {
+      "tier": "sonnet",
+      "effort": "high",
+      "why": "Implements one package with tests; high matches the Claude setting."
+    },
+    "verifier": {
+      "tier": "sonnet",
+      "effort": "medium",
+      "why": "Confirms or refutes one claim with evidence; medium balances speed and depth."
+    },
+    "scout": {
+      "tier": "haiku",
+      "effort": "low",
+      "why": "Read-only lookup with file:line answers; speed matters more than depth."
+    },
+    "checker": {
+      "tier": "haiku",
+      "effort": "low",
+      "why": "Runs fixed commands and returns raw output; no judgment needed."
+    }
+  }
+}

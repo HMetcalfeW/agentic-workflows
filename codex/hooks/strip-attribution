@@ -1,0 +1,405 @@
+#!/usr/bin/env bash
+# Codex PreToolUse hook (matcher: Bash). Removes Codex's co-author trailer and
+# "Generated with [Codex]" line from git commit and gh pr create/edit/comment/review
+# commands before they run. Prints nothing and exits 0 when there is nothing to change
+# or the input is not understood.
+#
+# It rewrites only text that is an argument of the command itself:
+#   git commit  -m/--message (also inside a cluster such as -am) and --trailer
+#   gh pr create|edit|comment|review  --body/-b and --title/-t
+# plus a heredoc that feeds such a command (git commit -F - <<EOF, or the same
+# pipeline). Everything else is left alone: a heredoc that writes a file
+# (cat > f <<EOF), an echo, a grep, a body file written by an earlier command, text
+# built by a script or variable. The git hooks in codex/git-hooks cover commit messages
+# in those cases; nothing covers PR bodies.
+#
+# An argument that is only the line is dropped together with its flag. If that would
+# leave git commit without any message source (-m, -F, -C and so on), the whole
+# command is left unchanged: the commit-msg git hook, or the user, deals with it.
+# An unterminated quote or heredoc also leaves the command unchanged.
+#
+# Why "allow" is safe here (checked against Codex source, tag rust-v0.174.0): for a
+# PreToolUse hook, permissionDecision "allow" only authorizes updatedInput. Codex swaps
+# the rewritten command into the tool call (core/src/tools/registry.rs apply_pre_tool_use)
+# and the exec approval requirement is computed afterwards from that command, so
+# execpolicy "prompt" rules still ask the user. Re-check this when upgrading Codex.
+# Never emit "ask" (unsupported, fails the hook) or "allow" without updatedInput.
+set -u
+
+command -v jq >/dev/null 2>&1 || exit 0
+
+# The shell lexer, in awk (POSIX features only: BSD awk on macOS, mawk and gawk on Linux).
+# It reads the command on stdin plus one sentinel character, so a trailing newline
+# survives, and prints the (possibly rewritten) command without the sentinel.
+# shellcheck disable=SC2016 # awk program, nothing to expand
+awk_prog='
+function blank(c) { return c == " " || c == "\t" }
+function find_from(ch, p,   r) { r = index(substr(S, p), ch); return r ? r + p - 1 : 0 }
+
+# Each skip_* takes the index of the opening character and returns the index after the
+# matching close, or 0 when the text ends first.
+function skip_dq(p,   c) {
+  p++
+  while (p <= N) {
+    c = substr(S, p, 1)
+    if (c == "\\") { p += 2; continue }
+    if (c == "\"") return p + 1
+    if (c == "$" && substr(S, p + 1, 1) == "(") { p = skip_sub(p + 2); if (!p) return 0; continue }
+    if (c == "`") { p = skip_bt(p); if (!p) return 0; continue }
+    p++
+  }
+  return 0
+}
+function skip_bt(p,   c) {
+  p++
+  while (p <= N) {
+    c = substr(S, p, 1)
+    if (c == "\\") { p += 2; continue }
+    if (c == "`") return p + 1
+    p++
+  }
+  return 0
+}
+function skip_sq(p,   e) { e = find_from(SQ, p + 1); return e ? e + 1 : 0 }
+function skip_ansi(p,   c) {
+  p += 2
+  while (p <= N) {
+    c = substr(S, p, 1)
+    if (c == "\\") { p += 2; continue }
+    if (c == SQ) return p + 1
+    p++
+  }
+  return 0
+}
+function skip_brace(p,   c, d) {
+  d = 1; p += 2
+  while (p <= N) {
+    c = substr(S, p, 1)
+    if (c == "\\") { p += 2; continue }
+    if (c == SQ) { p = skip_sq(p); if (!p) return 0; continue }
+    if (c == "\"") { p = skip_dq(p); if (!p) return 0; continue }
+    if (c == "{") d++
+    else if (c == "}") { d--; if (d == 0) return p + 1 }
+    p++
+  }
+  return 0
+}
+# a $ at p: skip the expansion that starts there; returns the next index (0 = unterminated)
+function skip_dollar(p,   n) {
+  n = substr(S, p + 1, 1)
+  if (n == "(") return skip_sub(p + 2)
+  if (n == "{") return skip_brace(p)
+  if (n == SQ) return skip_ansi(p)
+  return p + 1
+}
+# the tag word after << at p: sets HT and HDASH, returns the index after the word (0 = none)
+function read_tag(p,   c, e, t) {
+  p += 2
+  HDASH = 0
+  if (substr(S, p, 1) == "-") { HDASH = 1; p++ }
+  while (blank(substr(S, p, 1))) p++
+  t = ""
+  while (p <= N) {
+    c = substr(S, p, 1)
+    if (c == SQ || c == "\"") { e = find_from(c, p + 1); if (!e) return 0; t = t substr(S, p + 1, e - p - 1); p = e + 1; continue }
+    if (c == "\\") { t = t substr(S, p + 1, 1); p += 2; continue }
+    if (blank(c) || c == "\n" || index(";&|()<>", c)) break
+    t = t c; p++
+  }
+  if (t == "") return 0
+  HT = t
+  return p
+}
+# the body that starts at p ends at a line equal to tag: sets HB_TERM (start of that line),
+# returns the index after it (0 = no terminator)
+function skip_hbody(p, tag, dash,   e, line) {
+  while (p <= N) {
+    e = find_from("\n", p)
+    line = e ? substr(S, p, e - p) : substr(S, p)
+    if (dash) sub(/^\t+/, "", line)
+    if (line == tag) { HB_TERM = p; return e ? e + 1 : N + 1 }
+    if (!e) return 0
+    p = e + 1
+  }
+  return 0
+}
+# $( ... ): p is the index after the opening; heredocs inside are skipped, not analysed
+function skip_sub(p,   c, d, k, pn, ptag, pdash) {
+  d = 0; pn = 0
+  while (p <= N) {
+    c = substr(S, p, 1)
+    if (c == "\\") { p += 2; continue }
+    if (c == SQ) { p = skip_sq(p); if (!p) return 0; continue }
+    if (c == "\"") { p = skip_dq(p); if (!p) return 0; continue }
+    if (c == "`") { p = skip_bt(p); if (!p) return 0; continue }
+    if (c == "$") { p = skip_dollar(p); if (!p) return 0; continue }
+    if (c == "(") { d++; p++; continue }
+    if (c == ")") { if (d == 0) return p + 1; d--; p++; continue }
+    if (c == "<" && substr(S, p + 1, 1) == "<" && substr(S, p + 2, 1) != "<") {
+      p = read_tag(p); if (!p) return 0
+      pn++; ptag[pn] = HT; pdash[pn] = HDASH
+      continue
+    }
+    if (c == "\n" && pn > 0) {
+      p++
+      for (k = 1; k <= pn; k++) { p = skip_hbody(p, ptag[k], pdash[k]); if (!p) return 0 }
+      pn = 0
+      continue
+    }
+    p++
+  }
+  return 0
+}
+
+function end_cmd() {
+  if (curF) { ncmd++; cF[ncmd] = curF; cL[ncmd] = curL; cP[ncmd] = npipe }
+  curF = 0; curL = 0
+}
+function pipe_end() { npipe++ }
+
+# Phase 1: split the text into simple commands (word spans) and heredoc bodies.
+function lex(   i, c, c2, ws, e, k, hb) {
+  i = 1; npipe = 1; npend = 0
+  while (i <= N) {
+    c = substr(S, i, 1)
+    if (blank(c)) { i++; continue }
+    if (c == "\\" && substr(S, i + 1, 1) == "\n") { i += 2; continue }
+    if (c == "#") { e = find_from("\n", i); if (!e) break; i = e; continue }
+    if (c == "\n") {
+      end_cmd()
+      if (!cont) pipe_end()
+      i++
+      for (k = 1; k <= npend; k++) {
+        hb = i
+        i = skip_hbody(i, ptag[k], pdash[k]); if (!i) return 0
+        nh++; hS[nh] = hb; hE[nh] = HB_TERM; hP[nh] = ppipe[k]
+      }
+      npend = 0
+      continue
+    }
+    c2 = substr(S, i + 1, 1)
+    if (c == "<" && c2 == "<" && substr(S, i + 2, 1) != "<") {
+      i = read_tag(i); if (!i) return 0
+      npend++; ptag[npend] = HT; pdash[npend] = HDASH; ppipe[npend] = npipe
+      continue
+    }
+    if (c == ";" || c == "(" || c == ")") { end_cmd(); pipe_end(); i++; continue }
+    if (c == "|") {
+      end_cmd()
+      if (c2 == "|") { pipe_end(); i += 2 } else if (c2 == "&") i += 2; else i++
+      cont = 1
+      continue
+    }
+    if (c == "&" && c2 != ">") {
+      end_cmd(); pipe_end(); i += (c2 == "&") ? 2 : 1
+      if (c2 == "&") cont = 1
+      continue
+    }
+    if (c == "<" || c == ">" || c == "&") {
+      while (substr(S, i, 1) ~ /[<>&]/) i++
+      continue
+    }
+    ws = i
+    while (i <= N) {
+      c = substr(S, i, 1)
+      if (blank(c) || c == "\n" || c == ";" || c == "|" || c == "(" || c == ")" || c == "<" || c == ">" || c == "&") break
+      if (c == "\\") { i += 2; continue }
+      if (c == SQ) { i = skip_sq(i); if (!i) return 0; continue }
+      if (c == "\"") { i = skip_dq(i); if (!i) return 0; continue }
+      if (c == "`") { i = skip_bt(i); if (!i) return 0; continue }
+      if (c == "$") { i = skip_dollar(i); if (!i) return 0; continue }
+      i++
+    }
+    nw++; wS[nw] = ws; wE[nw] = i
+    if (!curF) curF = nw
+    curL = nw
+    cont = 0
+  }
+  end_cmd()
+  return npend == 0
+}
+
+function word(j) { return substr(S, wS[j], wE[j] - wS[j]) }
+function isopt(w) { return substr(w, 1, 1) == "-" }
+
+# queue the removal of [a, b) from the text
+function cut(a, b) { ne++; eS[ne] = a; eE[ne] = b }
+
+# every Codex line inside [a, b), with the blanks around it and one line break before it
+function line_edits(a, b,   rest, off, ms, me, ls, re) {
+  off = a
+  while (off < b) {
+    rest = substr(LOW, off, b - off)
+    if (!match(rest, PAT)) break
+    ms = off + RSTART - 1; me = ms + RLENGTH
+    ls = ms
+    while (ls > a && blank(substr(S, ls - 1, 1))) ls--
+    if (ls > a && substr(S, ls - 1, 1) == "\n") { ls--; if (ls > a && substr(S, ls - 1, 1) == "\r") ls-- }
+    re = me
+    while (re < b && blank(substr(S, re, 1))) re++
+    cut(ls, re)
+    off = re
+  }
+}
+
+# the word at j is the whole argument; true when it is quoted text that is only the line
+function only_line(j,   w, q, inner) {
+  w = word(j); q = substr(w, 1, 1)
+  if ((q != "\"" && q != SQ) || length(w) < 2 || substr(w, length(w), 1) != q) return 0
+  inner = tolower(substr(w, 2, length(w) - 2))
+  return inner ~ ONLY
+}
+
+# One argument of a message flag: flag word jf, value in word jv from index vs (the part
+# of the word after the flag text). removable: the whole flag may be dropped.
+# Returns 1 when the whole argument was dropped; sets refuse when it cannot be.
+function arg_edit(jf, jv, vs, removable,   w, q, inner, a) {
+  w = substr(S, vs, wE[jv] - vs); q = substr(w, 1, 1)
+  if ((q == "\"" || q == SQ) && length(w) >= 2 && substr(w, length(w), 1) == q) {
+    inner = tolower(substr(w, 2, length(w) - 2))
+    if (inner ~ ONLY) {
+      # a flag cluster such as -am cannot be dropped whole: leave the command alone
+      if (!removable) { refuse = 1; return 0 }
+      a = wS[jf]
+      while (a > 1 && blank(substr(S, a - 1, 1))) a--
+      cut(a, wE[jv])
+      return 1
+    }
+  }
+  line_edits(vs, wE[jv])
+  return 0
+}
+
+# the flags of one target command, from word j to word l
+function scan_flags(c, j, l, kind,   w, p, ch, dropped, srcs) {
+  dropped = 0; srcs = 0
+  for (; j <= l; j++) {
+    w = word(j)
+    if (w == "--") break
+    if (kind == "commit") {
+      if (w == "-m" || w == "--message") {
+        srcs++
+        if (j < l) { dropped += arg_edit(j, j + 1, wS[j + 1], 1); j++ }
+        continue
+      }
+      if (w == "--trailer") {
+        if (j < l) { arg_edit(j, j + 1, wS[j + 1], 1); j++ }
+        continue
+      }
+      if (w ~ /^--message=/) { srcs++; dropped += arg_edit(j, j, wS[j] + 10, 1) ; continue }
+      if (w ~ /^--trailer=/) { arg_edit(j, j, wS[j] + 10, 1); continue }
+      if (w == "-F" || w == "-C" || w == "-c" || w == "--file" || w == "--reuse-message" || w == "--reedit-message" || w == "--fixup" || w == "--squash") { srcs++; j++; continue }
+      if (w ~ /^--(file|reuse-message|reedit-message|fixup|squash)=/) { srcs++; continue }
+      if (w ~ /^-[A-Za-z]/) {
+        for (p = 2; p <= length(w); p++) {
+          ch = substr(w, p, 1)
+          if (ch == "m") {
+            srcs++
+            if (p == length(w)) { if (j < l) { arg_edit(j, j + 1, wS[j + 1], 0); j++ } }
+            else line_edits(wS[j] + p, wE[j])
+            break
+          }
+          if (ch == "F" || ch == "C" || ch == "c") { srcs++ }
+          if (ch == "F" || ch == "C" || ch == "c" || ch == "t") { if (p == length(w)) j++; break }
+        }
+      }
+    } else {
+      if (w == "--body" || w == "-b" || w == "--title" || w == "-t") {
+        if (j < l) { arg_edit(j, j + 1, wS[j + 1], 1); j++ }
+        continue
+      }
+      if (w ~ /^--body=/) { arg_edit(j, j, wS[j] + 7, 1); continue }
+      if (w ~ /^--title=/) { arg_edit(j, j, wS[j] + 8, 1); continue }
+      if (w ~ /^-[bt]./) { line_edits(wS[j] + 2, wE[j]); continue }
+    }
+  }
+  if (kind == "commit" && dropped > 0 && srcs - dropped <= 0) refuse = 1
+}
+
+# Phase 2: which simple commands are git commit or gh pr create|edit|comment|review?
+function classify(c,   j, l, w, base, n) {
+  j = cF[c]; l = cL[c]
+  while (j <= l) {
+    w = word(j)
+    if (w ~ /^[A-Za-z_][A-Za-z0-9_]*=/ || w == "{" || w == "!" || w == "if" || w == "then" || w == "else" || w == "elif" || w == "while" || w == "until" || w == "do" || w == "time" || w == "exec" || w == "command" || w == "env") j++
+    else break
+  }
+  if (j > l) return ""
+  base = word(j); sub(/.*\//, "", base)
+  if (base == "git") {
+    for (j++; j <= l && isopt(word(j)); j++) {
+      w = word(j)
+      if ((w == "-C" || w == "-c" || w == "--git-dir" || w == "--work-tree" || w == "--namespace" || w == "--super-prefix" || w == "--config-env")) j++
+    }
+    if (j <= l && word(j) == "commit") { cj[c] = j + 1; return "commit" }
+    return ""
+  }
+  if (base == "gh") {
+    n = 0
+    for (j++; j <= l; j++) {
+      w = word(j)
+      if (isopt(w)) { if (w == "-R" || w == "--repo") j++; continue }
+      n++
+      if (n == 1 && w != "pr") return ""
+      if (n == 2) { if (w == "create" || w == "edit" || w == "comment" || w == "review") { cj[c] = j + 1; return "pr" } return "" }
+    }
+  }
+  return ""
+}
+
+function merge_cuts(   i, j, t, m) {
+  for (i = 2; i <= ne; i++) {
+    t = eS[i]; m = eE[i]; j = i - 1
+    while (j >= 1 && eS[j] > t) { eS[j + 1] = eS[j]; eE[j + 1] = eE[j]; j-- }
+    eS[j + 1] = t; eE[j + 1] = m
+  }
+}
+
+function rewrite(   c, h, kind, out, pos, i) {
+  for (c = 1; c <= ncmd; c++) {
+    kind = classify(c)
+    if (kind != "") { ckind[c] = kind; ptarget[cP[c]] = 1 }
+  }
+  for (c = 1; c <= ncmd; c++) if (ckind[c] != "") scan_flags(c, cj[c], cL[c], ckind[c])
+  for (h = 1; h <= nh; h++) if (ptarget[hP[h]]) line_edits(hS[h], hE[h])
+  if (refuse || ne == 0) return S
+  merge_cuts()
+  out = ""; pos = 1
+  for (i = 1; i <= ne; i++) {
+    if (eS[i] < pos) { if (eE[i] > pos) pos = eE[i]; continue }
+    out = out substr(S, pos, eS[i] - pos)
+    pos = eE[i]
+  }
+  return out substr(S, pos)
+}
+
+{ T = (NR > 1 ? T "\n" : "") $0 }
+END {
+  SQ = "\047"
+  LINE = "(co-authored-by:[ \t]*codex[ \t]*<noreply@openai\\.com>|generated with \\[codex\\]\\(https://openai\\.com/codex/\\)\\.?)"
+  PAT = LINE
+  ONLY = "^[ \t]*" LINE "[ \t]*$"
+  S = substr(T, 1, length(T) - 1)
+  N = length(S)
+  LOW = tolower(S)
+  if (lex()) printf "%s", rewrite()
+  else printf "%s", S
+}
+'
+
+input=$(cat) || exit 0
+
+cmd=$(printf '%s' "$input" | jq -j 'select((.tool_name // "Bash") == "Bash") | .tool_input.command | select(type == "string")' 2>/dev/null; printf x)
+cmd=${cmd%x}
+[ -n "$cmd" ] || exit 0
+
+# cheap exit: nothing to remove
+printf '%s' "$cmd" | grep -Eiq 'noreply@openai\.com|generated with \[codex\]' || exit 0
+
+new=$({ printf '%s' "$cmd"; printf x; } | LC_ALL=C awk "$awk_prog" 2>/dev/null; printf x)
+new=${new%x}
+{ [ -n "$new" ] && [ "$new" != "$cmd" ]; } || exit 0
+
+printf '%s' "$input" | jq -c --arg new "$new" \
+  '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: (.tool_input | .command = $new)}}' 2>/dev/null
+exit 0

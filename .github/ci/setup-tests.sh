@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 # Behaviour tests for bootstrap.sh and doctor.sh. Each case gets its own throwaway
 # HOME and a stub `claude` on PATH, so nothing real is touched and the remote
-# installer never runs.
+# installer never runs. Codex is absent unless a case installs a stub `codex`
+# (AGENTIC_CODEX points at it), so a codex on the host is never used.
 #   bash .github/ci/setup-tests.sh <case>...    (or: all)
 #   cases: fresh-bash fresh-zsh bin-bash migration rc-wiring doctor-links user-rules
 #          legacy-backups repo-guards invalid-settings head-migration nonexistent-dotdot
 #          repo-spellings hardlinks rc-safety permission-shapes brew-bundle negative
-#          shell-source
+#          shell-source codex-fresh codex-existing-config codex-config-conflict
+#          codex-config-invalid codex-no-python codex-githooks codex-doctor codex-drift
+#          codex-guard codex-off codex-home
+# Set BASH_UNDER_TEST=/bin/bash to run bootstrap.sh and doctor.sh under that bash (3.2 on macOS).
 # Runs on BSD and GNU userland (macOS and Ubuntu runners).
 set -euo pipefail
 
@@ -68,7 +72,11 @@ exit 0
 STUB
   chmod +x "$SB/trip/brew"
   export HOME="$SB/home" PATH="$SB/bin:$SB/trip:$PATH" AGENTIC_BREW_PATHS=
-  unset CLAUDE_DIR AGENTIC_OS
+  # no host codex, python choice or git/Codex config location may leak into a case
+  export AGENTIC_CODEX=
+  unset CLAUDE_DIR AGENTIC_OS AGENTIC_PYTHON GIT_CONFIG_GLOBAL XDG_CONFIG_HOME CODEX_HOME GIT_CONFIG_NOSYSTEM
+  # an empty system config, so nothing on the host can set core.hooksPath under a case
+  export GIT_CONFIG_SYSTEM=/dev/null
   cd "$REPO"
   printf 'bash first on PATH: %s (%s)\n' "$(command -v bash)" "$(bash --version | head -1)"
   if [ -n "${BASH_UNDER_TEST:-}" ]; then
@@ -145,7 +153,7 @@ assert_rerun_is_noop() { # assert_rerun_is_noop [<repo-root to run bootstrap fro
   bootstrap_at "${1:-$REPO}"
   expect_rc 0 "second bootstrap run"
   expect_out "settings already up to date" "second bootstrap run"
-  if grep -E '^==> (linked|updated|backed up|merged|removed)' "$OUT" >/dev/null; then
+  if grep -E '^==> (linked|updated|backed up|merged|removed|inserted|set core|installed|made)' "$OUT" >/dev/null; then
     fail "second bootstrap run reported changes"
   fi
   snapshot "$HOME" > "$SB/snap2"
@@ -251,7 +259,7 @@ reset_home() {
 make_copy() {
   COPY="$SB/copy"
   mkdir -p "$COPY"
-  cp -R "$REPO/bootstrap.sh" "$REPO/claude" "$REPO/skills" "$REPO/agents" "$REPO/shell" "$REPO/scripts" "$COPY/"
+  cp -R "$REPO/bootstrap.sh" "$REPO/claude" "$REPO/skills" "$REPO/agents" "$REPO/shell" "$REPO/scripts" "$REPO/codex" "$COPY/"
 }
 
 count_in() { # count_in <file> <fixed-string>: number of matching lines
@@ -848,11 +856,1068 @@ STUB
   done
 }
 
+# ---- Codex ----
+
+# find_toml_python: a python3 with tomllib, found the way bootstrap.sh finds it; empty if none
+find_toml_python() {
+  local c
+  for c in python3 /opt/homebrew/bin/python3 python3.14 python3.13 python3.12 python3.11; do
+    if command -v "$c" >/dev/null 2>&1 && "$c" -c 'import tomllib' >/dev/null 2>&1; then
+      printf '%s\n' "$c"; return
+    fi
+  done
+}
+
+# require_toml_python: sets TOMLPY. Without one the case is skipped, except in CI, where it fails.
+require_toml_python() {
+  TOMLPY=$(find_toml_python)
+  [ -z "$TOMLPY" ] || return 0
+  [ -z "${CI:-}" ] || fail "no python3 with tomllib on this runner"
+  echo "SKIP: no python3 with tomllib on this machine"
+  return 1
+}
+
+# write_stub_codex [<execpolicy decision>|fail]: a codex that knows --version and
+# `execpolicy check`, which answers with the decision (default: forbidden for rm -rf /)
+write_stub_codex() {
+  local mode=${1:-real}
+  cat > "$SB/bin/codex" <<STUB
+#!/bin/sh
+case "\$1" in
+  --version) echo "codex-cli 0.0.0-stub" ;;
+  execpolicy)
+    case "$mode" in
+      fail) echo "stub: execpolicy failed" >&2; exit 1 ;;
+      real) case "\$*" in *"-- rm -rf /") echo '{"matchedRules":[],"decision":"forbidden"}' ;; *) echo '{"decision":"allow"}' ;; esac ;;
+      *) echo '{"matchedRules":[],"decision":"$mode"}' ;;
+    esac ;;
+esac
+STUB
+  chmod +x "$SB/bin/codex"
+  export AGENTIC_CODEX="$SB/bin/codex"
+}
+
+codex_sandbox() {
+  new_sandbox
+  export SHELL=/bin/bash
+  write_stub_codex
+}
+
+# cdir: the Codex directory bootstrap uses in this case
+cdir() { printf '%s\n' "${CODEX_HOME:-$HOME/.codex}"; }
+
+assert_codex_links() {
+  local s a n d
+  d=$(cdir)
+  assert_link "$d/AGENTS.md" "$REPO/claude/CLAUDE.md"
+  for s in "$REPO"/codex/skills/*/; do n=$(basename "$s"); assert_link "$HOME/.agents/skills/$n" "$REPO/codex/skills/$n"; done
+  for a in "$REPO"/codex/agents/*.toml; do n=$(basename "$a"); assert_link "$d/agents/$n" "$REPO/codex/agents/$n"; done
+  [ "$(find "$HOME/.agents/skills" "$d/agents" -type l | wc -l | tr -d ' ')" -ge 2 ] || fail "expected Codex skill and agent links"
+  assert_copy_of "$d/rules/agentic.rules" "$REPO/codex/rules/agentic.rules" 644
+  assert_copy_of "$d/hooks/strip-attribution" "$REPO/codex/hooks/strip-attribution" 755
+}
+
+# assert_copy_of <installed> <source> <mode>: a regular file (not a link) with the source's content
+assert_copy_of() {
+  [ -f "$1" ] && [ ! -L "$1" ] || fail "$1 is not a regular file"
+  cmp -s "$1" "$2" || fail "$1 differs from $2"
+  [ -n "$(find "$1" -maxdepth 0 -perm "$3")" ] || fail "$1 is not mode $3"
+}
+
+# assert_hooks_dir_copy <dir>: a real directory that mirrors codex/git-hooks, links relative
+assert_hooks_dir_copy() {
+  local e n
+  [ -d "$1" ] && [ ! -L "$1" ] || fail "$1 is not a real directory"
+  [ -x "$1/_dispatch" ] || fail "$1/_dispatch is not executable"
+  cmp -s "$1/_dispatch" "$REPO/codex/git-hooks/_dispatch" || fail "$1/_dispatch differs from the repo's"
+  for e in "$REPO"/codex/git-hooks/*; do
+    n=$(basename "$e")
+    if [ -L "$e" ]; then
+      [ -L "$1/$n" ] && [ "$(readlink "$1/$n")" = "$(readlink "$e")" ] || fail "$1/$n is not a link to $(readlink "$e")"
+    fi
+  done
+  [ "$(find "$1" -mindepth 1 | wc -l | tr -d ' ')" -eq "$(find "$REPO/codex/git-hooks" -mindepth 1 | wc -l | tr -d ' ')" ] \
+    || fail "$1 has a different number of entries than codex/git-hooks"
+  for e in "$1"/*; do
+    if [ -L "$e" ]; then case "$(readlink "$e")" in /*) fail "$e is an absolute link" ;; esac; fi
+  done
+}
+
+# the attribution hook appears exactly once under PreToolUse/Bash; it is spelled ~/.codex/...
+# for the default location and in full for another CODEX_HOME
+assert_codex_hook_entry() {
+  # shellcheck disable=SC2088  # the literal ~ is what hooks.json holds
+  local want="~/.codex/hooks/strip-attribution"
+  if [ -n "${CODEX_HOME:-}" ] && [ "$CODEX_HOME" != "$HOME/.codex" ]; then want="$CODEX_HOME/hooks/strip-attribution"; fi
+  jq -e --arg w "$want" '[.hooks.PreToolUse[]? | select(.matcher == "Bash") | .hooks[]?.command]
+         | map(select(. == $w)) | length == 1' "$(cdir)/hooks.json" >/dev/null \
+    || fail "hooks.json does not hold the strip-attribution hook ($want) exactly once"
+}
+
+assert_codex_config_block() { # needs TOMLPY
+  local cfg
+  cfg="$(cdir)/config.toml"
+  [ "$(sed -n 1p "$cfg")" = "# >>> agentic-workflows >>>" ] || fail "config.toml does not start with the marker"
+  [ "$(count_in "$cfg" "# >>> agentic-workflows >>>")" -eq 1 ] || fail "config.toml: expected one begin marker"
+  [ "$(count_in "$cfg" "# <<< agentic-workflows <<<")" -eq 1 ] || fail "config.toml: expected one end marker"
+  [ "$(sed '1d;/^# <<< agentic-workflows <<<$/,$d' "$cfg")" = "$(cat "$REPO/codex/config.block.toml")" ] \
+    || fail "config.toml block differs from codex/config.block.toml"
+  "$TOMLPY" -I -c 'import sys, tomllib
+d = tomllib.load(open(sys.argv[1], "rb"))
+assert d["default_permissions"] == "agentic"
+assert d["project_doc_fallback_filenames"] == ["CLAUDE.md"]
+assert d["permissions"]["agentic"]["extends"] == ":workspace"' "$cfg" || fail "config.toml does not parse with the block's keys at the top level"
+}
+
+# assert_config_tail <original>: everything below the block (and one blank line) is the original, byte for byte
+assert_config_tail() {
+  local cfg n
+  cfg="$(cdir)/config.toml"
+  n=$(grep -n '^# <<< agentic-workflows <<<$' "$cfg" | cut -d: -f1)
+  [ -n "$n" ] || fail "config.toml has no end marker"
+  [ -z "$(sed -n "$((n + 1))p" "$cfg")" ] || fail "no blank line after the block"
+  tail -n +"$((n + 2))" "$cfg" > "$SB/cfg.tail"
+  cmp -s "$SB/cfg.tail" "$1" || fail "config.toml below the block differs from the original"
+}
+
+# the global core.hooksPath is our copy (the one in the Codex directory), never the checkout
+assert_hooks_path_ours() {
+  [ "$(git config --global --get core.hooksPath)" = "$(cdir)/git-hooks" ] || fail "core.hooksPath is not $(cdir)/git-hooks"
+  assert_hooks_dir_copy "$(cdir)/git-hooks"
+}
+
+# a default run (no --git-hooks) leaves git config alone
+assert_git_untouched() {
+  [ ! -e "$HOME/.gitconfig" ] || fail "$HOME/.gitconfig exists although --git-hooks was not given"
+  [ -z "$(git config --global --get core.hooksPath || true)" ] || fail "core.hooksPath is set although --git-hooks was not given"
+  [ ! -e "$(cdir)/git-hooks" ] || fail "$(cdir)/git-hooks exists although --git-hooks was not given"
+}
+
+assert_codex_installed() {
+  assert_codex_links
+  assert_codex_hook_entry
+  [ -n "$(find "$(cdir)/config.toml" -maxdepth 0 -perm 600 2>/dev/null)" ] || fail "config.toml is not mode 600"
+  assert_codex_config_block
+  assert_git_untouched
+}
+
+# first backup under agentic-backups whose path matches the pattern
+backup_matching() { find "$HOME/.claude/agentic-backups" -path "$1" 2>/dev/null | head -1 || true; }
+
+# assert_backed_up <path-pattern> <file> <what>: some backup matching the pattern is a byte copy of the file
+assert_backed_up() {
+  local b
+  while IFS= read -r b; do
+    if cmp -s "$b" "$2"; then return 0; fi
+  done <<EOF2
+$(find "$HOME/.claude/agentic-backups" -path "$1" 2>/dev/null)
+EOF2
+  fail "$3 was not backed up byte for byte"
+}
+
+case_codex_fresh() {
+  require_toml_python || return 0
+  codex_sandbox
+  bootstrap
+  expect_rc 0 "first bootstrap run"
+  assert_installed "$(rc_for bash)"
+  assert_codex_installed
+  expect_out "Codex asks you to review new hooks in /hooks before they run" "first bootstrap run"
+  [ "$(count_in "$OUT" "review new hooks")" -eq 1 ] || fail "the hook review notice was not printed exactly once"
+  assert_rerun_is_noop
+  if grep -F 'review new hooks' "$OUT" >/dev/null; then fail "the second run repeated the hook review notice"; fi
+  expect_out "Codex hooks already up to date" "second bootstrap run"
+  expect_out "Codex config already up to date" "second bootstrap run"
+  echo "-- git hooks are opt-in: the default run printed the hint once and left git alone"
+  expect_out "to strip Codex's Co-authored-by line from commits run ./bootstrap.sh --git-hooks (sets global core.hooksPath; see docs/codex.md)" "second bootstrap run"
+  [ "$(count_in "$OUT" "run ./bootstrap.sh --git-hooks")" -eq 1 ] || fail "the git hooks hint was not printed exactly once"
+  assert_git_untouched
+  doctor --skip-tools
+  expect_rc 0 "doctor --skip-tools"
+  expect_out "codex rules forbid rm -rf /" "doctor --skip-tools"
+  expect_out "git core.hooksPath is unset" "doctor --skip-tools"
+  if grep -E '^  (warn|FAIL)' "$OUT" >/dev/null; then fail "doctor printed a warning or failure on a clean install"; fi
+}
+
+case_codex_existing_config() {
+  local cfg hj
+  require_toml_python || return 0
+  codex_sandbox
+  cfg="$HOME/.codex/config.toml"
+  hj="$HOME/.codex/hooks.json"
+  mkdir -p "$HOME/.codex"
+  cat > "$cfg" <<'TOML'
+# my codex config
+model = "gpt-5-codex"
+personality = "pragmatic"
+
+[projects."/x"]
+trust_level = "trusted"
+
+[projects."/y z"]
+trust_level = "untrusted"
+TOML
+  chmod 640 "$cfg"
+  cp "$cfg" "$SB/cfg.orig"
+  printf '%s\n' '{"other":1,"hooks":{"PreToolUse":[{"matcher":"Write","hooks":[{"type":"command","command":"echo user-pre"}]}],"SessionStart":[{"hooks":[{"type":"command","command":"echo user-start"}]}]}}' > "$hj"
+  cp "$hj" "$SB/hj.orig"
+  bootstrap
+  expect_rc 0 "bootstrap over an existing Codex config"
+  assert_codex_links
+  assert_codex_config_block
+  assert_config_tail "$SB/cfg.orig"
+  assert_git_untouched
+  [ -n "$(find "$cfg" -maxdepth 0 -perm 640)" ] || fail "config.toml mode changed from 640"
+  "$TOMLPY" -I -c 'import sys, tomllib
+d = tomllib.load(open(sys.argv[1], "rb"))
+assert d["model"] == "gpt-5-codex" and d["personality"] == "pragmatic"
+assert d["projects"]["/x"]["trust_level"] == "trusted" and d["projects"]["/y z"]["trust_level"] == "untrusted"' "$cfg" \
+    || fail "the user's keys are gone or changed"
+  assert_backed_up '*/home/.codex/config.toml*' "$SB/cfg.orig" "config.toml"
+  assert_backed_up '*/home/.codex/hooks.json*' "$SB/hj.orig" "hooks.json"
+  jq -e '.other == 1
+    and (.hooks.SessionStart == [{"hooks":[{"type":"command","command":"echo user-start"}]}])
+    and (.hooks.PreToolUse | length == 2)
+    and (.hooks.PreToolUse[0] == {"matcher":"Write","hooks":[{"type":"command","command":"echo user-pre"}]})' "$hj" >/dev/null \
+    || fail "the user's hooks were changed or reordered"
+  assert_codex_hook_entry
+  assert_rerun_is_noop
+  doctor --skip-tools
+  expect_rc 0 "doctor over an existing Codex config"
+
+  echo "-- no trailing newline, then an empty file"
+  reset_home
+  mkdir -p "$HOME/.codex"
+  printf 'model = "m"' > "$cfg"
+  cp "$cfg" "$SB/cfg.orig"
+  bootstrap
+  expect_rc 0 "bootstrap over a config without a trailing newline"
+  assert_codex_config_block
+  assert_config_tail "$SB/cfg.orig"
+  assert_rerun_is_noop
+  reset_home
+  mkdir -p "$HOME/.codex"
+  : > "$cfg"
+  bootstrap
+  expect_rc 0 "bootstrap over an empty config"
+  assert_codex_config_block
+  assert_rerun_is_noop
+
+  echo "-- an outdated block is replaced and the file below it is untouched"
+  reset_home
+  mkdir -p "$HOME/.codex"
+  printf 'model = "m"\n\n[projects."/x"]\ntrust_level = "trusted"\n' > "$cfg"
+  cp "$cfg" "$SB/cfg.orig"
+  bootstrap
+  expect_rc 0 "first bootstrap run"
+  sed 's/^project_doc_max_bytes = .*/project_doc_max_bytes = 1/' "$cfg" > "$SB/cfg.old" && cp "$SB/cfg.old" "$cfg"
+  doctor --skip-tools
+  expect_rc 0 "doctor with an outdated block (warn only)"
+  expect_out "agentic-workflows block is outdated" "doctor with an outdated block"
+  bootstrap
+  expect_rc 0 "bootstrap over an outdated block"
+  expect_out "updated agentic-workflows block in" "bootstrap over an outdated block"
+  assert_codex_config_block
+  assert_config_tail "$SB/cfg.orig"
+  assert_backed_up '*/home/.codex/config.toml*' "$SB/cfg.old" "the outdated config.toml"
+  assert_rerun_is_noop
+
+  echo "-- the hook already present with an absolute path is not added again"
+  printf '{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"%s/.codex/hooks/strip-attribution"}]}]}}\n' "$HOME" > "$hj"
+  cp "$hj" "$SB/hj.orig"
+  bootstrap
+  expect_rc 0 "bootstrap with the hook spelled with an absolute path"
+  expect_out "Codex hooks already up to date" "bootstrap with the hook spelled with an absolute path"
+  cmp -s "$hj" "$SB/hj.orig" || fail "hooks.json was rewritten although the hook was present"
+}
+
+case_codex_config_conflict() {
+  local kv key cfg
+  require_toml_python || return 0
+  codex_sandbox
+  cfg="$HOME/.codex/config.toml"
+  for kv in 'default_permissions = ":workspace"' 'sandbox_mode = "workspace-write"' 'project_doc_max_bytes = 1' \
+    'project_doc_fallback_filenames = ["X.md"]' '[permissions.agentic.filesystem]
+"~/x" = "read"'; do
+    case "$kv" in '['*) key=permissions.agentic ;; *) key=${kv%% *} ;; esac
+    echo "-- $key"
+    reset_home
+    mkdir -p "$HOME/.codex"
+    printf '%s\n' "$kv" > "$cfg"
+    cp "$cfg" "$SB/cfg.orig"
+    bootstrap
+    expect_rc 0 "bootstrap with $key in config.toml"
+    expect_out "sets $key outside the agentic-workflows block" "bootstrap with $key in config.toml"
+    expect_out "left the file unchanged" "bootstrap with $key in config.toml"
+    cmp -s "$cfg" "$SB/cfg.orig" || fail "config.toml changed although $key conflicts"
+    [ -z "$(backup_matching '*config.toml*')" ] || fail "config.toml was backed up although nothing was written"
+    assert_codex_links
+    assert_codex_hook_entry
+    assert_git_untouched
+    doctor --skip-tools
+    expect_rc 0 "doctor with a refused config step"
+    expect_out "has no agentic-workflows block" "doctor with a refused config step"
+  done
+
+  echo "-- a [permissions] table: a merge conflict, not an unparseable file"
+  reset_home
+  mkdir -p "$HOME/.codex"
+  printf 'model = "m"\n\n[permissions]\nfoo = 1\n' > "$cfg"
+  cp "$cfg" "$SB/cfg.orig"
+  bootstrap
+  expect_rc 0 "bootstrap with a [permissions] table"
+  expect_out "$cfg defines [permissions]" "bootstrap with a [permissions] table"
+  expect_out "Merge $REPO/codex/config.block.toml by hand" "bootstrap with a [permissions] table"
+  if grep -F 'does not parse as TOML' "$OUT" >/dev/null; then fail "a valid config.toml was reported as unparseable"; fi
+  cmp -s "$cfg" "$SB/cfg.orig" || fail "config.toml changed although the merge conflicts"
+  [ -z "$(backup_matching '*config.toml*')" ] || fail "config.toml was backed up although nothing was written"
+  assert_codex_links
+
+  echo "-- a sub-table of permissions is not a conflict"
+  reset_home
+  mkdir -p "$HOME/.codex"
+  printf '[permissions.other]\nfoo = 1\n' > "$cfg"
+  cp "$cfg" "$SB/cfg.orig"
+  bootstrap
+  expect_rc 0 "bootstrap with [permissions.other]"
+  assert_codex_config_block
+  assert_config_tail "$SB/cfg.orig"
+
+  echo "-- sandbox_mode inside a profile table is not a conflict"
+  reset_home
+  mkdir -p "$HOME/.codex"
+  printf '[profiles.p]\nsandbox_mode = "read-only"\n' > "$cfg"
+  cp "$cfg" "$SB/cfg.orig"
+  bootstrap
+  expect_rc 0 "bootstrap with sandbox_mode in a profile"
+  assert_codex_config_block
+  assert_config_tail "$SB/cfg.orig"
+
+  echo "-- a conflicting key added above an installed block"
+  { printf 'sandbox_mode = "workspace-write"\n'; cat "$cfg"; } > "$SB/cfg.new" && cp "$SB/cfg.new" "$cfg"
+  cp "$cfg" "$SB/cfg.orig"
+  bootstrap
+  expect_rc 0 "bootstrap with a conflict next to an installed block"
+  expect_out "sets sandbox_mode outside the agentic-workflows block" "bootstrap with a conflict next to an installed block"
+  cmp -s "$cfg" "$SB/cfg.orig" || fail "config.toml changed although sandbox_mode conflicts"
+}
+
+case_codex_config_invalid() {
+  local bad cfg hj py
+  require_toml_python || return 0
+  codex_sandbox
+  cfg="$HOME/.codex/config.toml"
+  hj="$HOME/.codex/hooks.json"
+  for bad in 'model = "x' '[[[' 'a = 1
+a = 2'; do
+    echo "-- $bad"
+    reset_home
+    mkdir -p "$HOME/.codex"
+    printf '%s\n' "$bad" > "$cfg"
+    cp "$cfg" "$SB/cfg.orig"
+    bootstrap
+    expect_rc 0 "bootstrap with an unparseable config.toml"
+    expect_out "does not parse as TOML" "bootstrap with an unparseable config.toml"
+    expect_out "left the file unchanged" "bootstrap with an unparseable config.toml"
+    cmp -s "$cfg" "$SB/cfg.orig" || fail "the unparseable config.toml was modified"
+    [ -z "$(backup_matching '*config.toml*')" ] || fail "config.toml was backed up although nothing was written"
+    assert_codex_links
+    assert_codex_hook_entry
+  done
+
+  echo "-- an unpaired marker"
+  reset_home
+  mkdir -p "$HOME/.codex"
+  printf '# >>> agentic-workflows >>>\nmodel = "m"\n' > "$cfg"
+  cp "$cfg" "$SB/cfg.orig"
+  bootstrap
+  expect_rc 0 "bootstrap with an unpaired marker"
+  expect_out "unpaired or repeated agentic-workflows marker" "bootstrap with an unpaired marker"
+  cmp -s "$cfg" "$SB/cfg.orig" || fail "config.toml with an unpaired marker was modified"
+
+  echo "-- the block moved below a table header"
+  reset_home
+  bootstrap
+  expect_rc 0 "first bootstrap run"
+  { printf '[t]\nx = 1\n'; cat "$cfg"; } > "$SB/cfg.new" && cp "$SB/cfg.new" "$cfg"
+  cp "$cfg" "$SB/cfg.orig"
+  bootstrap
+  expect_rc 0 "bootstrap with the block below a table"
+  expect_out "below a [table] header" "bootstrap with the block below a table"
+  cmp -s "$cfg" "$SB/cfg.orig" || fail "config.toml with a misplaced block was modified"
+
+  echo "-- an edit that leaves invalid TOML is rolled back from the backup"
+  reset_home
+  mkdir -p "$HOME/.codex"
+  printf 'model = "m"\n' > "$cfg"
+  cp "$cfg" "$SB/cfg.orig"
+  py=$(command -v "$TOMLPY")
+  # runs the real python, then corrupts the new text it was asked to write
+  cat > "$SB/badpy" <<STUB
+#!/bin/sh
+"$py" "\$@" || exit \$?
+if [ "\$#" -ge 5 ]; then printf 'x = [' >> "\$5"; fi
+STUB
+  chmod +x "$SB/badpy"
+  AGENTIC_PYTHON="$SB/badpy" bootstrap
+  expect_rc 0 "bootstrap whose edit does not validate"
+  expect_out "did not validate after the edit; restored it from the backup" "bootstrap whose edit does not validate"
+  cmp -s "$cfg" "$SB/cfg.orig" || fail "config.toml was not restored"
+  rm -rf "$HOME/.codex"
+  AGENTIC_PYTHON="$SB/badpy" bootstrap
+  expect_rc 0 "bootstrap whose new file does not validate"
+  [ ! -e "$cfg" ] || fail "the invalid new config.toml was left in place"
+
+  echo "-- a hooks.json that parses but cannot be merged stops bootstrap before anything changes"
+  for bad in '{"hooks":{"PreToolUse":["x"]}}' '{"hooks":{"PreToolUse":[{"hooks":["y"]}]}}'; do
+    reset_home
+    mkdir -p "$HOME/.codex"
+    printf '%s\n' "$bad" > "$hj"
+    snapshot "$HOME" > "$SB/home1"
+    bootstrap
+    expect_rc 1 "bootstrap with an unmergeable hooks.json $bad"
+    expect_out "cannot be merged with the attribution hook" "bootstrap with an unmergeable hooks.json $bad"
+    expect_out "Nothing was changed" "bootstrap with an unmergeable hooks.json $bad"
+    snapshot "$HOME" > "$SB/home2"
+    diff -u "$SB/home1" "$SB/home2" || fail "bootstrap changed HOME although hooks.json $bad cannot be merged"
+  done
+
+  echo "-- an unusable hooks.json stops bootstrap before anything changes"
+  for bad in 'not json' '{"hooks":[]}' '{"hooks":{"PreToolUse":{}}}' '[]'; do
+    reset_home
+    mkdir -p "$HOME/.codex"
+    printf '%s\n' "$bad" > "$hj"
+    snapshot "$HOME" > "$SB/home1"
+    bootstrap
+    expect_rc 1 "bootstrap with hooks.json $bad"
+    expect_out "hooks.json is not a JSON object" "bootstrap with hooks.json $bad"
+    expect_out "Nothing was changed" "bootstrap with hooks.json $bad"
+    snapshot "$HOME" > "$SB/home2"
+    diff -u "$SB/home1" "$SB/home2" || fail "bootstrap changed HOME although hooks.json is $bad"
+  done
+}
+
+case_codex_no_python() {
+  codex_sandbox
+  export AGENTIC_PYTHON="$SB/no-such-python"
+  bootstrap
+  expect_rc 0 "bootstrap without a python that has tomllib"
+  expect_out "no python3 with tomllib" "bootstrap without a python that has tomllib"
+  expect_out "Add the contents of $REPO/codex/config.block.toml to the top of it by hand" "bootstrap without a python that has tomllib"
+  [ ! -e "$HOME/.codex/config.toml" ] || fail "config.toml was created without a python to validate it"
+  assert_codex_links
+  assert_codex_hook_entry
+  assert_git_untouched
+  assert_rerun_is_noop
+}
+
+# bootstrap with --git-hooks
+bootstrap_hooks() { bootstrap_args_at "${1:-$REPO}" --no-brew --skip-claude-install --git-hooks; }
+
+# a run that must change nothing: $OUT is its output, the tree is compared with the snapshot before it
+assert_noop_after() { # assert_noop_after <what>; call after taking snapshot "$HOME" > "$SB/snap1" and mark
+  expect_rc 0 "$1"
+  if grep -E '^==> (linked|updated|backed up|merged|removed|inserted|set core|installed|made)' "$OUT" >/dev/null; then
+    fail "$1 reported changes"
+  fi
+  snapshot "$HOME" > "$SB/snap2"
+  diff -u "$SB/snap1" "$SB/snap2" || fail "$1 changed the tree"
+  assert_untouched_since_mark "$HOME" "$1"
+}
+
+new_commit_repo() { # new_commit_repo <dir>: a repo with one staged file, signing off
+  git init -q "$1"
+  git -C "$1" config user.name Test
+  git -C "$1" config user.email test@example.com
+  git -C "$1" config commit.gpgsign false
+  echo x > "$1/f"
+  git -C "$1" add f
+}
+
+case_codex_githooks() {
+  local cfg ours inc gc
+  codex_sandbox
+  cfg="$HOME/.gitconfig"
+  ours="$HOME/.codex/git-hooks"
+
+  echo "-- default run: git config untouched, the hint printed once, nothing installed for git"
+  printf '[user]\n\tname = Test\n\temail = test@example.com\n' > "$cfg"
+  cp "$cfg" "$SB/gc.orig"
+  bootstrap
+  expect_rc 0 "bootstrap without --git-hooks"
+  cmp -s "$cfg" "$SB/gc.orig" || fail ".gitconfig changed without --git-hooks"
+  [ ! -e "$ours" ] || fail "$ours exists without --git-hooks"
+  [ -z "$(git config --global --get core.hooksPath || true)" ] || fail "core.hooksPath was set without --git-hooks"
+  [ -z "$(backup_matching '*.gitconfig*')" ] || fail ".gitconfig was backed up although nothing was written"
+  expect_out "run ./bootstrap.sh --git-hooks (sets global core.hooksPath; see docs/codex.md)" "bootstrap without --git-hooks"
+  [ "$(count_in "$OUT" "--git-hooks (sets global core.hooksPath")" -eq 1 ] || fail "the hint was not printed exactly once"
+  doctor --skip-tools
+  expect_rc 0 "doctor with core.hooksPath unset"
+  expect_out "info  git core.hooksPath is unset" "doctor with core.hooksPath unset"
+
+  echo "-- --git-hooks: the copy is installed, core.hooksPath set, .gitconfig backed up"
+  bootstrap_hooks
+  expect_rc 0 "bootstrap --git-hooks"
+  expect_out "installed $ours" "bootstrap --git-hooks"
+  expect_out "set core.hooksPath to $ours" "bootstrap --git-hooks"
+  if grep -F -- '--git-hooks (sets global' "$OUT" >/dev/null; then fail "the hint was printed although --git-hooks was given"; fi
+  assert_hooks_path_ours
+  [ "$(git config --global --get user.name)" = Test ] || fail "the user's git settings were lost"
+  assert_backed_up '*/home/.gitconfig*' "$SB/gc.orig" ".gitconfig"
+  doctor --skip-tools
+  expect_rc 0 "doctor after --git-hooks"
+  expect_out "git core.hooksPath is $ours and matches codex/git-hooks" "doctor after --git-hooks"
+
+  echo "-- rerun with and without the flag: no-op, no hint"
+  snapshot "$HOME" > "$SB/snap1"; mark
+  bootstrap_hooks
+  expect_out "core.hooksPath already set to $ours" "bootstrap --git-hooks rerun"
+  assert_noop_after "bootstrap --git-hooks rerun"
+  snapshot "$HOME" > "$SB/snap1"; mark
+  bootstrap
+  assert_noop_after "plain rerun after --git-hooks"
+  if grep -F -- '--git-hooks (sets global' "$OUT" >/dev/null; then fail "the hint was printed although core.hooksPath is already ours"; fi
+
+  echo "-- end to end: a commit through the global hooks loses the Codex trailer; a repo's own hook still runs"
+  new_commit_repo "$SB/r"
+  printf '#!/bin/sh\necho ran > "%s/pre-commit-ran"\n' "$SB" > "$SB/r/.git/hooks/pre-commit"
+  chmod +x "$SB/r/.git/hooks/pre-commit"
+  run git -C "$SB/r" commit -q -m "subject" -m "Co-Authored-By: Codex <noreply@openai.com>"
+  expect_rc 0 "commit through the global hooks"
+  [ "$(git -C "$SB/r" log -1 --format=%B | grep -ci 'co-authored-by' || true)" -eq 0 ] || fail "the Codex trailer survived the commit"
+  [ -f "$SB/pre-commit-ran" ] || fail "the repo's own pre-commit hook did not run through the dispatcher"
+
+  echo "-- the copy does not depend on the checkout: install from a copy of the repo, then delete it"
+  reset_home
+  make_copy
+  bootstrap_hooks "$COPY"
+  expect_rc 0 "bootstrap --git-hooks from a copy of the checkout"
+  assert_hooks_path_ours
+  rm -rf "$COPY"
+  new_commit_repo "$SB/r2"
+  run git -C "$SB/r2" commit -q -m "subject" -m "Co-Authored-By: Codex <noreply@openai.com>"
+  expect_rc 0 "commit after the checkout is gone"
+  [ "$(git -C "$SB/r2" log -1 --format=%B | grep -ci 'co-authored-by' || true)" -eq 0 ] || fail "the trailer survived after the checkout was deleted"
+  assert_hooks_dir_copy "$ours"
+  [ "$(git config --global --get core.hooksPath)" = "$ours" ] || fail "core.hooksPath changed when the checkout was deleted"
+
+  echo "-- the installed copy drifts: doctor FAILs, a plain run repairs it and keeps the old one"
+  reset_home
+  bootstrap_hooks
+  expect_rc 0 "bootstrap --git-hooks from the checkout"
+  echo "# local edit" >> "$ours/_dispatch"
+  doctor --skip-tools
+  expect_rc 1 "doctor with an edited _dispatch"
+  expect_out "git hooks copy $ours differs from $REPO/codex/git-hooks (run ./bootstrap.sh)" "doctor with an edited _dispatch"
+  bootstrap
+  expect_rc 0 "bootstrap over an edited copy"
+  expect_out "installed $ours" "bootstrap over an edited copy"
+  assert_hooks_dir_copy "$ours"
+  [ -n "$(find "$HOME/.claude/agentic-backups" -path '*/git-hooks/_dispatch' 2>/dev/null)" ] || fail "the edited copy was not backed up"
+  rm "$ours/commit-msg"
+  doctor --skip-tools
+  expect_rc 1 "doctor with a missing hook link"
+  bootstrap
+  assert_hooks_dir_copy "$ours"
+
+  echo "-- another value in the global config: refused, nothing written, the chaining line printed"
+  reset_home
+  bootstrap
+  git config --global core.hooksPath /somewhere/else
+  cp "$cfg" "$SB/gc.orig"
+  snapshot "$HOME" > "$SB/snap1"; mark
+  bootstrap_hooks
+  expect_rc 0 "bootstrap --git-hooks with another core.hooksPath"
+  expect_out "core.hooksPath is already /somewhere/else; left it alone" "bootstrap --git-hooks with another core.hooksPath"
+  expect_out "To chain, call $REPO/codex/git-hooks/commit-msg" "bootstrap --git-hooks with another core.hooksPath"
+  cmp -s "$cfg" "$SB/gc.orig" || fail ".gitconfig changed although core.hooksPath was set elsewhere"
+  [ ! -e "$ours" ] || fail "the copy was installed although core.hooksPath is set elsewhere"
+  assert_untouched_since_mark "$HOME" "bootstrap --git-hooks with another core.hooksPath"
+  doctor --skip-tools
+  expect_rc 0 "doctor with another core.hooksPath"
+  expect_out "info  git core.hooksPath is '/somewhere/else'" "doctor with another core.hooksPath"
+  bootstrap
+  if grep -F -- '--git-hooks (sets global' "$OUT" >/dev/null; then fail "a plain run printed the hint although core.hooksPath is someone else's"; fi
+
+  echo "-- system scope (GIT_CONFIG_SYSTEM): refused when it differs, accepted when it is ours"
+  reset_home
+  bootstrap
+  printf '[core]\n\thooksPath = /sys/hooks\n' > "$SB/system.gitconfig"
+  export GIT_CONFIG_SYSTEM="$SB/system.gitconfig"
+  snapshot "$HOME" > "$SB/snap1"; mark
+  bootstrap_hooks
+  expect_rc 0 "bootstrap --git-hooks with a system core.hooksPath"
+  expect_out "core.hooksPath is already /sys/hooks; left it alone" "bootstrap --git-hooks with a system core.hooksPath"
+  [ ! -e "$cfg" ] || fail ".gitconfig was written although the system config sets core.hooksPath"
+  [ ! -e "$ours" ] || fail "the copy was installed although the system config sets core.hooksPath"
+  assert_untouched_since_mark "$HOME" "bootstrap --git-hooks with a system core.hooksPath"
+  printf '[core]\n\thooksPath = %s\n' "$ours" > "$SB/system.gitconfig"
+  bootstrap_hooks
+  expect_rc 0 "bootstrap --git-hooks with our copy set at system level"
+  expect_out "core.hooksPath already set to $ours" "bootstrap --git-hooks with our copy set at system level"
+  [ ! -e "$cfg" ] || fail ".gitconfig was written although the system config already holds our copy"
+  assert_hooks_dir_copy "$ours"
+  export GIT_CONFIG_SYSTEM=/dev/null
+
+  echo "-- [include] and [includeIf] in the global config: refused, nothing written"
+  reset_home
+  bootstrap
+  printf '[core]\n\thooksPath = /inc/hooks\n' > "$HOME/inc.gitconfig"
+  inc=$(printf '[include]\n\tpath = ~/inc.gitconfig\n')
+  for gc in "$inc" \
+    "$(printf '[includeIf "gitdir:/nonexistent/"]\n\tpath = ~/inc.gitconfig\n')" \
+    "$(printf '[includeIf "gitdir:/nonexistent/"]\n\tpath = inc.gitconfig\n')"; do
+    printf '%s\n' "$gc" > "$cfg"
+    cp "$cfg" "$SB/gc.orig"
+    snapshot "$HOME" > "$SB/snap1"; mark
+    bootstrap_hooks
+    expect_rc 0 "bootstrap --git-hooks with $(printf '%s' "$gc" | head -1)"
+    expect_out "core.hooksPath is already /inc/hooks; left it alone" "bootstrap --git-hooks with $(printf '%s' "$gc" | head -1)"
+    cmp -s "$cfg" "$SB/gc.orig" || fail ".gitconfig changed: $gc"
+    [ ! -e "$ours" ] || fail "the copy was installed although an include sets core.hooksPath: $gc"
+    assert_untouched_since_mark "$HOME" "bootstrap --git-hooks with $(printf '%s' "$gc" | head -1)"
+  done
+  echo "-- an includeIf file that does not set core.hooksPath changes nothing"
+  printf '[user]\n\tname = Inc\n' > "$HOME/inc.gitconfig"
+  printf '[includeIf "gitdir:/nonexistent/"]\n\tpath = ~/inc.gitconfig\n' > "$cfg"
+  bootstrap_hooks
+  expect_rc 0 "bootstrap --git-hooks with an unrelated includeIf"
+  assert_hooks_path_ours
+
+  echo "-- GIT_CONFIG_GLOBAL is honoured"
+  reset_home
+  export GIT_CONFIG_GLOBAL="$SB/global.gitconfig"
+  bootstrap_hooks
+  expect_rc 0 "bootstrap --git-hooks with GIT_CONFIG_GLOBAL"
+  [ ! -e "$cfg" ] || fail "bootstrap wrote $cfg although GIT_CONFIG_GLOBAL is set"
+  grep -qF "hooksPath = $ours" "$GIT_CONFIG_GLOBAL" || fail "GIT_CONFIG_GLOBAL does not hold core.hooksPath"
+
+  echo "-- --no-git-hooks is gone"
+  bootstrap_args_at "$REPO" --no-brew --skip-claude-install --no-git-hooks
+  expect_rc 2 "bootstrap --no-git-hooks"
+  expect_out "unknown argument: --no-git-hooks" "bootstrap --no-git-hooks"
+}
+
+# every message the Codex checks can print, one at a time
+case_codex_doctor() {
+  codex_sandbox
+  make_copy
+  bootstrap_at "$COPY"
+  expect_rc 0 "bootstrap from the copy"
+  doctor_at "$COPY" --skip-tools
+  expect_rc 0 "doctor baseline"
+
+  echo "-- repointed, foreign and broken links FAIL"
+  ln -sfn /nonexistent "$HOME/.codex/agents/scout.toml"
+  doctor_at "$COPY" --skip-tools
+  expect_rc 1 "doctor with a repointed agent link"
+  expect_out "codex agent scout points to /nonexistent" "doctor with a repointed agent link"
+  ln -sfn "$COPY/codex/agents/scout.toml" "$HOME/.codex/agents/scout.toml"
+  ln -sfn "$COPY/claude/settings.json" "$HOME/.codex/AGENTS.md"
+  doctor_at "$COPY" --skip-tools
+  expect_rc 1 "doctor with a foreign AGENTS.md link"
+  expect_out "codex AGENTS.md points to $COPY/claude/settings.json" "doctor with a foreign AGENTS.md link"
+  ln -sfn "$COPY/claude/CLAUDE.md" "$HOME/.codex/AGENTS.md"
+  rm "$HOME/.agents/skills/review"
+  echo "not a link" > "$HOME/.agents/skills/review"
+  doctor_at "$COPY" --skip-tools
+  expect_rc 1 "doctor with a regular file in place of a skill link"
+  expect_out "codex skill review not linked" "doctor with a regular file in place of a skill link"
+  rm "$HOME/.agents/skills/review"
+  ln -s "$COPY/codex/skills/review" "$HOME/.agents/skills/review"
+  rm "$COPY/codex/agents/scout.toml"
+  ln -s /nonexistent "$COPY/codex/agents/scout.toml"
+  doctor_at "$COPY" --skip-tools
+  expect_rc 1 "doctor with a dangling agent target"
+  expect_out "codex agent scout is a broken link" "doctor with a dangling agent target"
+  rm "$COPY/codex/agents/scout.toml"
+  cp "$REPO/codex/agents/scout.toml" "$COPY/codex/agents/scout.toml"
+  doctor_at "$COPY" --skip-tools
+  expect_rc 0 "doctor after restoring the agent"
+
+  echo "-- the hook and the rules are copies: a link, a changed file or a missing file FAIL"
+  cp "$HOME/.codex/rules/agentic.rules" "$SB/rules.good"
+  echo "# local edit" >> "$HOME/.codex/rules/agentic.rules"
+  doctor_at "$COPY" --skip-tools
+  expect_rc 1 "doctor with an edited rules copy"
+  expect_out "codex rules differs from $COPY/codex/rules/agentic.rules (run ./bootstrap.sh)" "doctor with an edited rules copy"
+  rm "$HOME/.codex/rules/agentic.rules"
+  doctor_at "$COPY" --skip-tools
+  expect_rc 1 "doctor with the rules copy missing"
+  expect_out "codex rules is missing" "doctor with the rules copy missing"
+  ln -s "$COPY/codex/rules/agentic.rules" "$HOME/.codex/rules/agentic.rules"
+  doctor_at "$COPY" --skip-tools
+  expect_rc 1 "doctor with the rules as a link into the checkout"
+  expect_out "codex rules is a link, expected a copy" "doctor with the rules as a link into the checkout"
+  rm "$HOME/.codex/rules/agentic.rules"
+  cp "$SB/rules.good" "$HOME/.codex/rules/agentic.rules"
+  echo "# local edit" >> "$HOME/.codex/hooks/strip-attribution"
+  doctor_at "$COPY" --skip-tools
+  expect_rc 1 "doctor with an edited hook copy"
+  expect_out "codex hook strip-attribution differs from $COPY/codex/hooks/strip-attribution (run ./bootstrap.sh)" "doctor with an edited hook copy"
+  bootstrap_at "$COPY"
+  expect_rc 0 "bootstrap repairing the hook copy"
+  expect_out "installed $HOME/.codex/hooks/strip-attribution" "bootstrap repairing the hook copy"
+  doctor_at "$COPY" --skip-tools
+  expect_rc 0 "doctor after repairing the hook copy"
+
+  echo "-- an installed hook that is not executable FAILs"
+  chmod -x "$HOME/.codex/hooks/strip-attribution"
+  doctor_at "$COPY" --skip-tools
+  expect_rc 1 "doctor with a non-executable hook"
+  expect_out "strip-attribution is not executable (run ./bootstrap.sh)" "doctor with a non-executable hook"
+  bootstrap_at "$COPY"
+  expect_out "made $HOME/.codex/hooks/strip-attribution executable" "bootstrap fixing the hook mode"
+  doctor_at "$COPY" --skip-tools
+  expect_rc 0 "doctor after fixing the hook mode"
+
+  echo "-- config, hooks.json only warn"
+  printf '{}\n' > "$HOME/.codex/hooks.json"
+  doctor_at "$COPY" --skip-tools
+  expect_rc 0 "doctor with an empty hooks.json"
+  expect_out "lacks the strip-attribution hook" "doctor with an empty hooks.json"
+  bootstrap_at "$COPY"
+  expect_rc 0 "bootstrap restoring the hook"
+  sed 's/^project_doc_max_bytes = .*/project_doc_max_bytes = 1/' "$HOME/.codex/config.toml" > "$SB/cfg.old"
+  cp "$SB/cfg.old" "$HOME/.codex/config.toml"
+  doctor_at "$COPY" --skip-tools
+  expect_rc 0 "doctor with an outdated block"
+  expect_out "agentic-workflows block is outdated" "doctor with an outdated block"
+  : > "$HOME/.codex/config.toml"
+  doctor_at "$COPY" --skip-tools
+  expect_rc 0 "doctor with an empty config.toml"
+  expect_out "has no agentic-workflows block" "doctor with an empty config.toml"
+
+  echo "-- core.hooksPath: unset or someone else's is info, our copy is checked, a missing one FAILs"
+  git config --global core.hooksPath /elsewhere
+  doctor_at "$COPY" --skip-tools
+  expect_rc 0 "doctor with another core.hooksPath"
+  expect_out "info  git core.hooksPath is '/elsewhere', not managed here" "doctor with another core.hooksPath"
+  git config --global core.hooksPath "$SB/old-clone/codex/git-hooks"
+  doctor_at "$COPY" --skip-tools
+  expect_rc 1 "doctor with a core.hooksPath into a clone that is gone"
+  expect_out "$SB/old-clone/codex/git-hooks, which no longer has _dispatch" "doctor with a core.hooksPath into a clone that is gone"
+  git config --global core.hooksPath "$HOME/.codex/git-hooks"
+  doctor_at "$COPY" --skip-tools
+  expect_rc 1 "doctor with core.hooksPath at a copy that was never installed"
+  expect_out "points at $HOME/.codex/git-hooks but it or its _dispatch is missing" "doctor with core.hooksPath at a copy that was never installed"
+  bootstrap_hooks "$COPY"
+  expect_rc 0 "bootstrap --git-hooks"
+  doctor_at "$COPY" --skip-tools
+  expect_rc 0 "doctor with our copy installed"
+  expect_out "git core.hooksPath is $HOME/.codex/git-hooks and matches codex/git-hooks" "doctor with our copy installed"
+  chmod -x "$HOME/.codex/git-hooks/_dispatch"
+  doctor_at "$COPY" --skip-tools
+  expect_rc 1 "doctor with a non-executable _dispatch"
+  expect_out "its _dispatch is missing" "doctor with a non-executable _dispatch"
+  bootstrap_at "$COPY"
+  expect_out "made $HOME/.codex/git-hooks/_dispatch executable" "bootstrap fixing _dispatch"
+  rm -rf "$HOME/.codex/git-hooks"
+  doctor_at "$COPY" --skip-tools
+  expect_rc 1 "doctor with the copy deleted"
+  expect_out "points at $HOME/.codex/git-hooks but it or its _dispatch is missing" "doctor with the copy deleted"
+
+  echo "-- execpolicy: a wrong answer or an error only warns"
+  git config --global --unset core.hooksPath
+  doctor_at "$COPY" --skip-tools
+  expect_rc 0 "doctor with core.hooksPath unset again"
+  write_stub_codex allow
+  doctor_at "$COPY" --skip-tools
+  expect_rc 0 "doctor with codex allowing rm -rf /"
+  expect_out "codex rules did not forbid rm -rf /" "doctor with codex allowing rm -rf /"
+  write_stub_codex fail
+  doctor_at "$COPY" --skip-tools
+  expect_rc 0 "doctor with a failing execpolicy"
+  expect_out "codex execpolicy check failed" "doctor with a failing execpolicy"
+
+  echo "-- no codex: one warning, no Codex checks"
+  export AGENTIC_CODEX=
+  doctor_at "$COPY" --skip-tools
+  expect_rc 0 "doctor without codex"
+  expect_out "codex not on PATH: skipping codex checks" "doctor without codex"
+  if grep -F 'codex AGENTS.md' "$OUT" >/dev/null; then fail "doctor ran the Codex link checks without codex"; fi
+}
+
+case_codex_drift() {
+  codex_sandbox
+  command -v python3 >/dev/null 2>&1 || fail "python3 is required for gen-codex.py"
+  run python3 "$REPO/scripts/gen-codex.py" --check
+  expect_rc 0 "gen-codex.py --check on the checkout"
+  make_copy
+  bootstrap_at "$COPY"
+  expect_rc 0 "bootstrap from the copy"
+  doctor_at "$COPY" --skip-tools
+  expect_rc 0 "doctor baseline"
+  expect_out "generated Codex agents and skills are current" "doctor baseline"
+
+  echo "-- a hand edit of a generated agent"
+  echo "# hand edit" >> "$COPY/codex/agents/scout.toml"
+  run python3 "$COPY/scripts/gen-codex.py" --check
+  expect_rc 1 "gen-codex.py --check with a hand-edited agent"
+  doctor_at "$COPY" --skip-tools
+  expect_rc 1 "doctor with a hand-edited agent"
+  expect_out "generated Codex files differ from their sources" "doctor with a hand-edited agent"
+  run python3 "$COPY/scripts/gen-codex.py"
+  expect_rc 0 "gen-codex.py regenerating"
+  doctor_at "$COPY" --skip-tools
+  expect_rc 0 "doctor after regenerating"
+
+  echo "-- a file the generator did not make, beside the generated ones"
+  run python3 "$COPY/scripts/gen-codex.py" --check
+  expect_rc 0 "gen-codex.py --check before adding extras"
+  echo "hand-written" > "$COPY/codex/skills/review/notes.md"
+  run python3 "$COPY/scripts/gen-codex.py" --check
+  expect_rc 1 "gen-codex.py --check with an extra file in a skill folder"
+  expect_out "extra (not generated" "gen-codex.py --check with an extra file in a skill folder"
+  expect_out "codex/skills/review/notes.md" "gen-codex.py --check with an extra file in a skill folder"
+  doctor_at "$COPY" --skip-tools
+  expect_rc 1 "doctor with an extra file in a skill folder"
+  rm "$COPY/codex/skills/review/notes.md"
+  echo "hand-written" > "$COPY/codex/agents/extra.md"
+  run python3 "$COPY/scripts/gen-codex.py" --check
+  expect_rc 1 "gen-codex.py --check with an extra file in agents"
+  expect_out "codex/agents/extra.md" "gen-codex.py --check with an extra file in agents"
+  mkdir "$COPY/codex/skills/empty-dir"
+  rm "$COPY/codex/agents/extra.md"
+  run python3 "$COPY/scripts/gen-codex.py" --check
+  expect_rc 1 "gen-codex.py --check with an empty folder under skills"
+  rmdir "$COPY/codex/skills/empty-dir"
+  run python3 "$COPY/scripts/gen-codex.py" --check
+  expect_rc 0 "gen-codex.py --check after removing the extras"
+
+  echo "-- a source edit that was not regenerated"
+  printf '\nExtra line.\n' >> "$COPY/skills/review/SKILL.md"
+  doctor_at "$COPY" --skip-tools
+  expect_rc 1 "doctor with a changed source"
+  expect_out "generated Codex files differ from their sources" "doctor with a changed source"
+}
+
+case_codex_guard() {
+  local what
+  codex_sandbox
+  make_copy
+  mkdir -p "$HOME/.codex"
+
+  echo "-- ~/.codex/rules is a symlink to the copy's rules directory"
+  ln -s "$COPY/codex/rules" "$HOME/.codex/rules"
+  assert_refused "rules directory linked into the repo" "inside the repo"
+  rm "$HOME/.codex/rules"
+
+  echo "-- ~/.agents/skills is a symlink to the copy's skills"
+  mkdir -p "$HOME/.agents"
+  ln -s "$COPY/codex/skills" "$HOME/.agents/skills"
+  assert_refused "skills directory linked into the repo" "inside the repo"
+  rm "$HOME/.agents/skills"
+
+  echo "-- AGENTS.md, the rules, the hook, hooks.json and config.toml are symlinks to other files in the copy"
+  for what in "AGENTS.md:$COPY/codex/config.block.toml" "rules/agentic.rules:$COPY/codex/hooks/strip-attribution" \
+    "hooks/strip-attribution:$COPY/codex/rules/agentic.rules" \
+    "hooks.json:$COPY/codex/hooks/hooks.fragment.json" "config.toml:$COPY/codex/config.block.toml"; do
+    mkdir -p "$(dirname "$HOME/.codex/${what%%:*}")"
+    ln -s "${what#*:}" "$HOME/.codex/${what%%:*}"
+    assert_refused "$HOME/.codex/${what%%:*} linked into the repo" "symlink into the repo"
+    rm "$HOME/.codex/${what%%:*}"
+  done
+
+  echo "-- the hook and rules hard-linked to repo files, config.toml too, and an agent"
+  ln "$COPY/codex/hooks/strip-attribution" "$HOME/.codex/hooks/strip-attribution"
+  assert_refused "the hook hard-linked to the repo" "hard link"
+  rm "$HOME/.codex/hooks/strip-attribution"
+  ln "$COPY/codex/rules/agentic.rules" "$HOME/.codex/rules/agentic.rules"
+  assert_refused "the rules hard-linked to the repo" "hard link"
+  rm "$HOME/.codex/rules/agentic.rules"
+  ln "$COPY/codex/config.block.toml" "$HOME/.codex/config.toml"
+  assert_refused "config.toml hard-linked to the repo" "hard link"
+  rm "$HOME/.codex/config.toml"
+  mkdir -p "$HOME/.codex/agents"
+  ln "$COPY/codex/agents/scout.toml" "$HOME/.codex/agents/scout.toml"
+  assert_refused "an agent hard-linked to the repo" "hard link"
+  rm "$HOME/.codex/agents/scout.toml"
+
+  echo "-- an old install: the hook and rules are links to the right files, and become copies"
+  mkdir -p "$HOME/.codex/hooks" "$HOME/.codex/rules"
+  ln -s "$COPY/codex/hooks/strip-attribution" "$HOME/.codex/hooks/strip-attribution"
+  ln -s "$COPY/codex/rules/agentic.rules" "$HOME/.codex/rules/agentic.rules"
+  bootstrap_at "$COPY"
+  expect_rc 0 "bootstrap over links from an older version"
+  assert_copy_of "$HOME/.codex/hooks/strip-attribution" "$COPY/codex/hooks/strip-attribution" 755
+  assert_copy_of "$HOME/.codex/rules/agentic.rules" "$COPY/codex/rules/agentic.rules" 644
+  [ -L "$(find "$HOME/.claude/agentic-backups" -path '*/hooks/strip-attribution' | head -1)" ] || fail "the old hook link was not kept in the backups"
+  assert_rerun_is_noop "$COPY"
+
+  echo "-- a changed hook or rules file is backed up before it is replaced"
+  echo "# user edit" >> "$HOME/.codex/rules/agentic.rules"
+  cp "$HOME/.codex/rules/agentic.rules" "$SB/rules.edited"
+  bootstrap_at "$COPY"
+  expect_rc 0 "bootstrap over an edited rules copy"
+  assert_copy_of "$HOME/.codex/rules/agentic.rules" "$COPY/codex/rules/agentic.rules" 644
+  assert_backed_up '*/home/.codex/rules/agentic.rules*' "$SB/rules.edited" "the edited rules"
+
+  echo "-- ~/.gitconfig is a symlink into the copy: only --git-hooks cares"
+  ln -s "$COPY/codex/config.block.toml" "$HOME/.gitconfig"
+  snapshot_copy
+  bootstrap_at "$COPY"
+  expect_rc 0 "bootstrap without --git-hooks with .gitconfig linked into the repo"
+  assert_copy_unchanged ".gitconfig linked into the repo, no --git-hooks"
+  mark
+  snapshot "$HOME" > "$SB/home1"
+  bootstrap_hooks "$COPY"
+  expect_rc 1 "bootstrap --git-hooks with .gitconfig linked into the repo"
+  expect_out "symlink into the repo" "bootstrap --git-hooks with .gitconfig linked into the repo"
+  assert_copy_unchanged ".gitconfig linked into the repo, --git-hooks"
+  snapshot "$HOME" > "$SB/home2"
+  diff -u "$SB/home1" "$SB/home2" || fail "bootstrap --git-hooks changed HOME with .gitconfig linked into the repo"
+  rm "$HOME/.gitconfig"
+
+  echo "-- the git-hooks copy target is a symlink into the repo"
+  ln -s "$COPY/codex/git-hooks" "$HOME/.codex/git-hooks"
+  snapshot_copy
+  bootstrap_hooks "$COPY"
+  expect_rc 1 "bootstrap --git-hooks with ~/.codex/git-hooks linked into the repo"
+  expect_out "inside the repo" "bootstrap --git-hooks with ~/.codex/git-hooks linked into the repo"
+  assert_copy_unchanged "the git-hooks target linked into the repo"
+  rm "$HOME/.codex/git-hooks"
+}
+
+# assert_refused <what> <message>: bootstrap from the copy must exit 1, print the
+# message, and leave both HOME and the copy exactly as they were
+assert_refused() {
+  snapshot_copy
+  snapshot "$HOME" > "$SB/home1"
+  bootstrap_at "$COPY"
+  expect_rc 1 "bootstrap with $1"
+  expect_out "$2" "bootstrap with $1"
+  assert_copy_unchanged "$1"
+  snapshot "$HOME" > "$SB/home2"
+  diff -u "$SB/home1" "$SB/home2" || fail "bootstrap changed HOME with $1"
+}
+
+# no codex, or --no-codex: nothing Codex-related is created
+case_codex_off() {
+  new_sandbox
+  export SHELL=/bin/bash
+
+  echo "-- no codex installed"
+  bootstrap
+  expect_rc 0 "bootstrap without codex"
+  expect_out "codex not found; skipping Codex setup" "bootstrap without codex"
+  [ ! -e "$HOME/.codex" ] || fail "bootstrap created ~/.codex without codex"
+  [ ! -e "$HOME/.agents" ] || fail "bootstrap created ~/.agents without codex"
+  [ ! -e "$HOME/.gitconfig" ] || fail "bootstrap wrote .gitconfig without codex"
+  doctor --skip-tools
+  expect_rc 0 "doctor without codex"
+  expect_out "codex not on PATH: skipping codex checks" "doctor without codex"
+
+  echo "-- --no-codex with codex installed"
+  reset_home
+  write_stub_codex
+  bootstrap_args_at "$REPO" --no-brew --skip-claude-install --no-codex
+  expect_rc 0 "bootstrap --no-codex"
+  [ ! -e "$HOME/.codex" ] || fail "--no-codex still created ~/.codex"
+  [ ! -e "$HOME/.agents" ] || fail "--no-codex still created ~/.agents"
+  [ ! -e "$HOME/.gitconfig" ] || fail "--no-codex still wrote .gitconfig"
+  if grep -F 'codex not found' "$OUT" >/dev/null; then fail "--no-codex printed the codex-not-found line"; fi
+
+  echo "-- --git-hooks without codex installed does nothing either"
+  reset_home
+  export AGENTIC_CODEX=
+  bootstrap_hooks
+  expect_rc 0 "bootstrap --git-hooks without codex"
+  [ ! -e "$HOME/.gitconfig" ] || fail "--git-hooks without codex wrote .gitconfig"
+  [ ! -e "$HOME/.codex" ] || fail "--git-hooks without codex created ~/.codex"
+
+  echo "-- -h documents both flags"
+  run ./bootstrap.sh -h
+  expect_rc 0 "bootstrap -h"
+  expect_out "--no-codex" "bootstrap -h"
+  expect_out "--git-hooks" "bootstrap -h"
+  expect_out "CODEX_HOME" "bootstrap -h"
+  if grep -F -- '--no-git-hooks' "$OUT" >/dev/null; then fail "bootstrap -h still documents --no-git-hooks"; fi
+}
+
+# CODEX_HOME replaces ~/.codex in bootstrap and doctor, and in the command written to hooks.json
+case_codex_home() {
+  local ch f
+  require_toml_python || return 0
+  codex_sandbox
+  ch="$SB/elsewhere/codex-dir"
+  export CODEX_HOME="$ch"
+
+  echo "-- a relative CODEX_HOME is refused before anything changes"
+  snapshot "$HOME" > "$SB/home1"
+  CODEX_HOME=relative/dir bootstrap
+  expect_rc 1 "bootstrap with a relative CODEX_HOME"
+  expect_out "CODEX_HOME must be an absolute path" "bootstrap with a relative CODEX_HOME"
+  snapshot "$HOME" > "$SB/home2"
+  diff -u "$SB/home1" "$SB/home2" || fail "bootstrap changed HOME with a relative CODEX_HOME"
+
+  echo "-- everything lands under CODEX_HOME, nothing under ~/.codex"
+  bootstrap
+  expect_rc 0 "bootstrap with CODEX_HOME"
+  [ ! -e "$HOME/.codex" ] || fail "bootstrap created ~/.codex although CODEX_HOME is set"
+  assert_codex_links
+  assert_codex_hook_entry
+  assert_codex_config_block
+  assert_git_untouched
+  jq -e --arg w "$ch/hooks/strip-attribution" '[.hooks.PreToolUse[].hooks[].command] | any(. == $w)' "$ch/hooks.json" >/dev/null     || fail "hooks.json does not run $ch/hooks/strip-attribution"
+  # shellcheck disable=SC2088  # the literal ~ is what must not be in hooks.json
+  if grep -F '~/.codex' "$ch/hooks.json" >/dev/null; then fail "hooks.json still names ~/.codex"; fi
+  [ -x "$(jq -r '.hooks.PreToolUse[0].hooks[0].command' "$ch/hooks.json")" ] || fail "the command in hooks.json is not an executable file"
+  assert_rerun_is_noop
+  doctor --skip-tools
+  expect_rc 0 "doctor with CODEX_HOME"
+  expect_out "codex ($ch)" "doctor with CODEX_HOME"
+  if grep -E '^  (warn|FAIL)' "$OUT" >/dev/null; then fail "doctor printed a warning or failure with CODEX_HOME"; fi
+
+  echo "-- doctor reads CODEX_HOME, not ~/.codex"
+  f="$ch/hooks/strip-attribution"
+  echo "# edit" >> "$f"
+  doctor --skip-tools
+  expect_rc 1 "doctor with an edited hook under CODEX_HOME"
+  expect_out "$ch" "doctor with an edited hook under CODEX_HOME"
+  bootstrap
+  printf '{}
+' > "$ch/hooks.json"
+  doctor --skip-tools
+  expect_out "$ch/hooks.json lacks the strip-attribution hook" "doctor with an empty hooks.json under CODEX_HOME"
+  bootstrap
+  doctor --skip-tools
+  expect_rc 0 "doctor after restoring hooks.json"
+
+  echo "-- --git-hooks puts the copy and core.hooksPath under CODEX_HOME"
+  bootstrap_hooks
+  expect_rc 0 "bootstrap --git-hooks with CODEX_HOME"
+  assert_hooks_path_ours
+  [ "$(git config --global --get core.hooksPath)" = "$ch/git-hooks" ] || fail "core.hooksPath is not under CODEX_HOME"
+  doctor --skip-tools
+  expect_rc 0 "doctor with the git hooks under CODEX_HOME"
+  expect_out "git core.hooksPath is $ch/git-hooks and matches codex/git-hooks" "doctor with the git hooks under CODEX_HOME"
+
+  echo "-- an existing hook entry spelled with the default ~/.codex path does not count as the new one"
+  reset_home
+  mkdir -p "$ch"
+  printf '{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"~/.codex/hooks/strip-attribution"}]}]}}\n' > "$ch/hooks.json"
+  bootstrap
+  expect_rc 0 "bootstrap over a hooks.json that names the default location"
+  jq -e '[.hooks.PreToolUse[].hooks[].command] | length == 2' "$ch/hooks.json" >/dev/null || fail "the CODEX_HOME hook was not added next to the ~/.codex one"
+
+  echo "-- CODEX_HOME equal to ~/.codex keeps the ~ spelling"
+  reset_home
+  export CODEX_HOME="$HOME/.codex"
+  bootstrap
+  expect_rc 0 "bootstrap with CODEX_HOME=~/.codex"
+  assert_codex_hook_entry
+  jq -e '.hooks.PreToolUse[0].hooks[0].command == "~/.codex/hooks/strip-attribution"' "$HOME/.codex/hooks.json" >/dev/null \
+    || fail "hooks.json does not use the ~ spelling for the default location"
+}
+
 [ "$#" -gt 0 ] || { echo "usage: setup-tests.sh <case>... | all" >&2; exit 2; }
 if [ "$1" = all ]; then
   set -- fresh-bash fresh-zsh bin-bash migration rc-wiring doctor-links user-rules legacy-backups \
     repo-guards invalid-settings head-migration nonexistent-dotdot repo-spellings hardlinks rc-safety \
-    permission-shapes brew-bundle negative shell-source
+    permission-shapes brew-bundle negative shell-source codex-fresh codex-existing-config \
+    codex-config-conflict codex-config-invalid codex-no-python codex-githooks codex-doctor \
+    codex-drift codex-guard codex-off codex-home
 fi
 for c in "$@"; do
   case "$c" in
@@ -876,6 +1941,17 @@ for c in "$@"; do
     brew-bundle) (case_brew_bundle) ;;
     negative) (case_negative) ;;
     shell-source) (case_shell_source) ;;
+    codex-fresh) (case_codex_fresh) ;;
+    codex-existing-config) (case_codex_existing_config) ;;
+    codex-config-conflict) (case_codex_config_conflict) ;;
+    codex-config-invalid) (case_codex_config_invalid) ;;
+    codex-no-python) (case_codex_no_python) ;;
+    codex-githooks) (case_codex_githooks) ;;
+    codex-doctor) (case_codex_doctor) ;;
+    codex-drift) (case_codex_drift) ;;
+    codex-guard) (case_codex_guard) ;;
+    codex-off) (case_codex_off) ;;
+    codex-home) (case_codex_home) ;;
     *) echo "unknown case: $c" >&2; exit 2 ;;
   esac
   echo "PASS $c"

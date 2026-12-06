@@ -10,5 +10,5 @@ These apply in every repo; a repo's own CLAUDE.md adds to them.
 - Give each parallel agent its own git worktree (`wt <branch>`), never a shared working tree.
 - Keep secrets out of files, logs, commits and prompts. If you find one, stop and say so.
 - Model tiers: Opus/Fable for design, research and review; Sonnet for implementation; Haiku for narrow, checkable work.
-- For non-trivial work use `/implement` (idea to staged, reviewed code) and `/review` (verified findings).
-- Never add `Co-Authored-By` trailers or "Generated with Claude Code" lines to commits, PRs or files. Hunter is the sole author.
+- For non-trivial work use the implement and review skills (idea to staged, reviewed code; verified findings). Claude Code invokes them as `/name`, Codex as `$name`.
+- Never add `Co-Authored-By` trailers or "Generated with ..." lines, for any tool (Claude Code, Codex or other), to commits, PRs or files. Hunter is the sole author.

@@ -88,3 +88,20 @@ Other:
 - Compound commands, pipes and redirection depend on how Claude Code splits a command before
   matching. That is unverified.
 - `gh --template` is assumed to have no access to the environment. That is untested.
+
+## Codex
+
+`codex/rules/agentic.rules` and the sandbox profile in `codex/config.block.toml` carry this policy to
+Codex, with weaker matching. Rules match leading tokens only, so a flag in any other position, or
+with an attached value, is not caught. Path denies apply only to sandboxed commands, and a Codex
+`allow` runs outside the sandbox with no prompt.
+
+That makes an allow rule more dangerous there than here: an allowed `fd`, `rg`, `go test`, `make`
+or `git log` could run arbitrary commands or write files unprompted through flags a prefix rule
+cannot exclude (`fd -x`, `rg --pre`, `go test -exec`, `git log --output`, `jq` reading `env`). The
+Claude policy has the same class of gap for any flag its deny list does not name, but it prompts
+differently, because an allow here runs under Claude Code's own permission modes. So the Codex
+rules do not copy the allow list: `fd`, `rg`, `tree`, `jq`, `git log/show/diff`, `go test/vet` and
+`make test/lint` have no Codex rule, which leaves them sandboxed under the default approval policy.
+Only `git status`, `git add`, `git branch --show-current` and `--list`, `git worktree list`, `ls`,
+`gh pr view/list/diff/checks` and `gh issue view` are allowed. See [codex.md](codex.md#limits).

@@ -1,0 +1,29 @@
+# Inserted by bootstrap into ~/.codex/config.toml between markers.
+#
+# Bootstrap rules:
+# - Insert only when none of these keys exist: default_permissions,
+#   project_doc_fallback_filenames, project_doc_max_bytes, any permissions.agentic.*,
+#   and sandbox_mode (it forces Codex back to the legacy sandbox keys and the
+#   profile below is ignored).
+# - Insert at the TOP of the file, before the first [table] header. The block has
+#   no [table] headers, only top-level keys (dotted keys), so it cannot swallow
+#   keys that follow it. Appending at the end of a file with tables would put
+#   these keys inside the last table.
+
+default_permissions = "agentic"
+project_doc_fallback_filenames = ["CLAUDE.md"]
+project_doc_max_bytes = 65536
+
+permissions.agentic.extends = ":workspace"
+permissions.agentic.description = "Workspace sandbox with secret paths denied"
+
+# Secret directories. deny beats read and write.
+permissions.agentic.filesystem."~/.ssh" = "deny"
+permissions.agentic.filesystem."~/.aws" = "deny"
+permissions.agentic.filesystem."~/.gnupg" = "deny"
+permissions.agentic.filesystem."~/.config/gh" = "deny"
+
+# Env files inside each workspace root.
+permissions.agentic.filesystem.":workspace_roots"."**/*.env" = "deny"
+permissions.agentic.filesystem.":workspace_roots"."**/.env" = "deny"
+permissions.agentic.filesystem.":workspace_roots"."**/.env.*" = "deny"

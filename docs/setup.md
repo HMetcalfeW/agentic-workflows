@@ -1,7 +1,7 @@
 # Setup
 
 ```bash
-./bootstrap.sh [--no-brew] [--skip-claude-install] [-h]
+./bootstrap.sh [--no-brew] [--skip-claude-install] [--no-codex] [--git-hooks] [-h]
 scripts/doctor.sh [--skip-tools] [-h]
 ```
 
@@ -9,6 +9,8 @@ scripts/doctor.sh [--skip-tools] [-h]
 |---|---|
 | `--no-brew` | Skip Homebrew and the Brewfile. `jq` must already be installed. |
 | `--skip-claude-install` | Never run the remote Claude Code installer. |
+| `--no-codex` | Do not configure Codex, even if `codex` is installed. |
+| `--git-hooks` | With Codex: also install a copy of `codex/git-hooks` in the Codex directory and set the global git `core.hooksPath` to it, which strips Codex's co-author line from commit messages. Off by default; without it git config is never read or written. Refused, writing nothing, if any git config scope already sets `core.hooksPath`. See [codex.md](codex.md#git-hooks-opt-in). |
 | `-h` | Print usage. |
 
 ## Remote installers
@@ -94,6 +96,24 @@ nothing.
 `Linux`) overrides `uname -s`, and `AGENTIC_BREW_PATHS` (colon-separated) replaces the brew lookup.
 Both exist for tests. Do not set them.
 
+## Codex
+
+The Codex steps run only when `codex` is on PATH and you did not pass `--no-codex`. Otherwise
+bootstrap prints a note and skips them. They link `~/.codex/AGENTS.md`, the skills in
+`~/.agents/skills` and the agents; copy the exec rules and the attribution hook into `~/.codex`
+(replaced only when their content differs, after a backup); merge the hook into
+`~/.codex/hooks.json`; and add a marker block to the top of `~/.codex/config.toml`. `CODEX_HOME`
+replaces `~/.codex` (absolute path). The `hooks.json` merge is computed in the preflight, so a file
+it cannot handle stops bootstrap with nothing changed. The `config.toml` and `hooks.json` steps back
+up the old file first, under `~/.claude/agentic-backups/<timestamp>/home/.codex/`. A `config.toml`
+that does not parse, that already sets one of the block's keys, or that defines a `[permissions]`
+table (the block would redefine it) is left unchanged with a warning that says which.
+
+The global git `core.hooksPath` is not touched unless you pass `--git-hooks`; the last line of the
+run says so. With the flag, any scope that already sets it (system, global, an include, an
+`[includeIf]`) makes bootstrap do nothing and print how to chain.
+See [codex.md](codex.md) for what each piece does.
+
 ## Plugins and attribution
 
 `claude/settings.json` enables plugins from Anthropic's official marketplace. They install on the
@@ -123,7 +143,13 @@ FAIL:
 - a rule in `allow`, `ask` or `deny` that `claude/retired-permissions.json` retired (run
   `./bootstrap.sh` to remove it);
 - a missing `git`, `gh`, `jq`, `rg`, `fd`, `fzf`, `tmux`, `direnv`, `mise`, `uv`, `go`, `node` or
-  `claude`.
+  `claude`;
+- with `codex` installed: a Codex link (`AGENTS.md`, a skill, an agent) that is missing, broken or
+  points elsewhere; the installed rules or hook missing, a link, or different from the repo's copy
+  (run `./bootstrap.sh`), or the hook not executable; generated files in `codex/` that differ from
+  their sources or extra files beside them (`scripts/gen-codex.py --check`); a global
+  `core.hooksPath` that points at the git hooks copy when that copy or its `_dispatch` is missing
+  or differs from `codex/git-hooks`, or at a `codex/git-hooks` whose `_dispatch` is gone.
 
 Warn:
 
@@ -133,11 +159,16 @@ Warn:
   skill or agent;
 - attribution not off, or `includeCoAuthoredBy` true;
 - the shell rc does not source `shell/agentic.sh`;
+- with `codex` installed: the `config.toml` block missing or outdated, `hooks.json` without the
+  attribution hook, or `codex execpolicy` not forbidding `rm -rf /`. With `codex` missing, doctor
+  warns and skips these. An unset `core.hooksPath`, or one that is someone else's, is only an
+  `info` line (the hooks are opt-in);
 - an old Claude Code version, plugins from `claude/settings.json` missing from `claude plugin list`,
   commit signing off, `gh` not authenticated.
 
 `--skip-tools` skips every check that depends on the machine and not on the repo: tool presence,
-Claude Code version, plugins, git signing and `gh`.
+Claude Code version, plugins, git signing and `gh`. The Codex checks still run whenever `codex` is
+installed.
 
 ## CI
 
@@ -145,4 +176,7 @@ Claude Code version, plugins, git signing and `gh`.
 on `ubuntu-latest` and `macos-latest`. The cases cover a fresh install and a no-op rerun under bash
 and zsh, a migration, and the negative cases. Each runs in a throwaway home with a stub `claude`, and
 doctor runs with `--skip-tools`. Every case runs under the first `bash` on PATH. The `bin-bash` case
-reruns the fresh and migration cases under `/bin/bash` (3.2 on macOS).
+reruns the fresh and migration cases under `/bin/bash` (3.2 on macOS). On the macOS job a further
+step runs `codex-fresh` and `codex-existing-config` under `/bin/bash` too, so the Codex path is
+covered by bash 3.2. The `codex-*` cases use a stub `codex` and their own throwaway home, never
+your `~/.codex`, `~/.agents` or `~/.gitconfig`.
