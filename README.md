@@ -2,7 +2,8 @@
 
 Two Claude Code skills, `/implement` and `/review`, plus the playbook every agent in a run reads. The
 repo also holds the machine setup for running them: tools, a permission policy, global rules and
-shell helpers.
+shell helpers. The same skills and agents also run in Codex, as `$implement` and `$review`; see
+[docs/codex.md](docs/codex.md).
 
 ## Quick start
 
@@ -17,13 +18,18 @@ scripts/doctor.sh
 if it is missing, links the skills and agents into `~/.claude`, merges the permission policy into
 your settings and adds a short marker block (the source line, plus a guarded brew shellenv line if
 needed) to your shell rc. Run it again at any time; with nothing to change
-it touches nothing. Then, in any repo:
+it touches nothing. If `codex` is on your PATH, it also sets up Codex: skills, agents, command
+rules, an attribution hook and a block in `~/.codex/config.toml`. `--no-codex` skips that. Global git
+hooks that strip Codex's co-author line from commits are opt-in: `./bootstrap.sh --git-hooks` (see
+[docs/codex.md](docs/codex.md#git-hooks-opt-in) for what it changes). Then, in any repo:
 
 ```
 /review
 /review 18
 /implement "add a --quiet flag"
 ```
+
+In Codex the same skills are `$review` and `$implement`.
 
 ## What is in the repo
 
@@ -35,10 +41,12 @@ it touches nothing. Then, in any repo:
 | `agents/` | `scout` and `checker` (Haiku), `builder` and `verifier` (Sonnet), `reviewer` (Opus), `architect` (Fable). |
 | `evals/` | Behavioural tests for both skills, run with `claude plugin eval`. |
 | `Brewfile`, `bootstrap.sh` | The tools and the script that installs everything. |
+| `codex/` | The Codex layer: generated skills and agents, `tiers.json`, command rules, a config block, the attribution hook and git hooks, and tests. |
 | `claude/` | `settings.json` (permissions, plugins), `CLAUDE.md` (global rules), `retired-permissions.json` (rules to remove on upgrade). |
 | `shell/agentic.sh` | `wt <branch>` gives each agent its own git worktree. Also `wtl`, `wtrm`, `ccp`. |
+| `scripts/gen-codex.py` | Writes `codex/agents/` and `codex/skills/` from `agents/` and `skills/`. `--check` fails on drift. |
 | `scripts/doctor.sh` | Pass/fail check of the setup. |
-| `docs/` | Setup, permissions and eval notes, plus the research and design behind the model tiers. |
+| `docs/` | Setup, permissions, Codex and eval notes, plus the research and design behind the model tiers. |
 
 Tier policy: Opus and Fable for design, research and review; Sonnet for implementation; Haiku for
 narrow, checkable work.
@@ -74,5 +82,7 @@ Agent names differ by install. Loose files give `verifier`; the plugin gives
 
 - [docs/setup.md](docs/setup.md): what bootstrap does and refuses to do, flags, backups, what
   doctor checks, CI.
+- [docs/codex.md](docs/codex.md): what bootstrap installs for Codex, how the files are generated,
+  attribution stripping, and the limits.
 - [docs/permissions.md](docs/permissions.md): the permission policy and where it falls short.
 - [docs/evals.md](docs/evals.md): running the evals, results, and what the first runs showed.

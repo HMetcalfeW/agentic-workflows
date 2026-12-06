@@ -20,7 +20,21 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: shellcheck
-        run: shellcheck -s bash bootstrap.sh scripts/*.sh .github/ci/*.sh shell/agentic.sh
+        run: |
+          shellcheck -s bash bootstrap.sh scripts/*.sh .github/ci/*.sh shell/agentic.sh
+          shellcheck -s bash codex/tests/*.sh codex/hooks/strip-attribution codex/git-hooks/_dispatch
+
+      - name: Generated Codex agents and skills are current
+        run: python3 scripts/gen-codex.py --check
+
+      # rules-check.sh needs the real codex binary (`codex execpolicy`), which is not
+      # installed on the runner, so it is not run here: run it locally after changing
+      # codex/rules/agentic.rules. config-block-check.sh prints SKIP for its codex checks.
+      - name: Codex tests that need no codex binary
+        run: |
+          bash codex/tests/attribution-test.sh
+          bash codex/tests/config-block-check.sh
+          echo "SKIP codex/tests/rules-check.sh: needs the real codex binary"
 
       - name: JSON files parse
         run: |
@@ -47,7 +61,9 @@ jobs:
           fi
 
   # Each step is one case of .github/ci/setup-tests.sh: its own throwaway HOME and a stub
-  # `claude` on PATH, so the remote installer never runs. Locally: bash .github/ci/setup-tests.sh <case>
+  # `claude` on PATH, so the remote installer never runs. The codex-* cases add a stub `codex`
+  # (never the real one) and a throwaway HOME, so no real ~/.codex, ~/.agents or ~/.gitconfig is
+  # touched. Locally: bash .github/ci/setup-tests.sh <case>
   setup:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
@@ -128,3 +144,44 @@ jobs:
 
       - name: Source shell/agentic.sh under bash and zsh
         run: bash .github/ci/setup-tests.sh shell-source
+
+      - name: Codex - fresh install, no-op rerun, doctor passes
+        run: bash .github/ci/setup-tests.sh codex-fresh
+
+      - name: Codex - existing config.toml and hooks.json keep every byte and entry
+        run: bash .github/ci/setup-tests.sh codex-existing-config
+
+      - name: Codex - conflicting config keys are refused and named
+        run: bash .github/ci/setup-tests.sh codex-config-conflict
+
+      - name: Codex - unparseable config and unusable hooks.json
+        run: bash .github/ci/setup-tests.sh codex-config-invalid
+
+      - name: Codex - no python with tomllib skips the config step
+        run: bash .github/ci/setup-tests.sh codex-no-python
+
+      - name: Codex - git hooks are opt-in (--git-hooks), copied, refused when any scope sets core.hooksPath
+        run: bash .github/ci/setup-tests.sh codex-githooks
+
+      - name: Codex - doctor FAILs and warnings
+        run: bash .github/ci/setup-tests.sh codex-doctor
+
+      - name: Codex - generated files drift, extra files beside them
+        run: bash .github/ci/setup-tests.sh codex-drift
+
+      - name: Codex - bootstrap never writes through the repo
+        run: bash .github/ci/setup-tests.sh codex-guard
+
+      - name: Codex - absent codex and --no-codex leave nothing behind
+        run: bash .github/ci/setup-tests.sh codex-off
+
+      - name: Codex - CODEX_HOME is honoured
+        run: bash .github/ci/setup-tests.sh codex-home
+
+      # bootstrap.sh and doctor.sh run under /bin/bash, which is 3.2 on macOS runners, so the
+      # Codex path (copies, hooks.json merge, config block, arrays) is covered by 3.2 too
+      - name: Codex under /bin/bash (3.2 on macOS)
+        if: runner.os == 'macOS'
+        env:
+          BASH_UNDER_TEST: /bin/bash
+        run: bash .github/ci/setup-tests.sh codex-fresh codex-existing-config

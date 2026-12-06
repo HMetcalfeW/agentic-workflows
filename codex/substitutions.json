@@ -1,0 +1,234 @@
+{
+  "_note": "Rules scripts/gen-codex.py applies to skills/*/SKILL.md (and a few to agents/*.md) to write the Codex copies. Rules run in order. Every rule must match at least once (or exactly `count` times) unless `optional` is true; a rule that stops matching fails the run, so a source edit cannot silently drop a rewrite. Types: literal (exact text, may span wrapped lines), regex (Python re, MULTILINE), remove (literal with empty replacement), role_table (rewrites the Model and Effort cells of the playbook role table from codex/tiers.json). In `replace`, {tier:NAME} is that tier's model, {model:ROLE} and {effort:ROLE} come from tiers.json. `parts` limits a rule to description and/or body (default both). `in` lists targets as skill:NAME or agent:NAME; fnmatch globs allowed. The description frontmatter value goes through the same rules.",
+  "frontmatter_keep": ["name", "description"],
+  "rules": [
+    {
+      "id": "playbook-desc-preload",
+      "why": "Agent files cannot preload skills; subagents inherit them from the parent.",
+      "type": "literal",
+      "in": ["skill:playbook"],
+      "find": "preload it into every subagent",
+      "replace": "make it available to every subagent"
+    },
+    {
+      "id": "playbook-preloaded",
+      "why": "Codex agent files have no skills key; each agent file tells its agent to load $playbook.",
+      "type": "literal",
+      "in": ["skill:playbook"],
+      "find": "The orchestrator loads it first; subagents get\nit preloaded.",
+      "replace": "The orchestrator loads it first (`$playbook`); subagents load it too, because\ntheir agent files tell them to."
+    },
+    {
+      "id": "playbook-scratch",
+      "why": "Codex has no session scratchpad.",
+      "type": "literal",
+      "in": ["skill:playbook"],
+      "find": "Temporary files go in the session scratchpad.",
+      "replace": "Temporary files go in a temp directory outside the repo (`mktemp -d`)."
+    },
+    {
+      "id": "playbook-role-table",
+      "why": "Model and effort cells come from codex/tiers.json, not from the Claude source.",
+      "type": "role_table",
+      "in": ["skill:playbook"],
+      "parts": ["body"]
+    },
+    {
+      "id": "playbook-escalate-note",
+      "why": "Codex agents inherit the parent sandbox, so the Never column is not enforced.",
+      "type": "literal",
+      "in": ["skill:playbook"],
+      "find": "Escalate one tier when a role fails its check twice.",
+      "replace": "Escalate one tier when a role fails its check twice.\n\nCodex limit: custom agents inherit the parent session's sandbox, so the Never column is\nenforced by instruction only. After a `scout`, `checker`, `verifier` or `reviewer` returns, run\n`git status --short` and report any change it made."
+    },
+    {
+      "id": "playbook-agent-names",
+      "why": "Plugin namespacing does not exist in Codex; agents are TOML files in ~/.codex/agents/.",
+      "type": "literal",
+      "in": ["skill:playbook"],
+      "find": "Agent names: when this plugin is installed as a plugin, the agents are `agentic-workflows:scout`,\n`agentic-workflows:verifier`, and so on. When the files are copied loose into `~/.claude/agents/`,\nthe bare names apply. Try the namespaced name first and fall back to the bare one.",
+      "replace": "Agent names: the agents are custom agents in `~/.codex/agents/`, spawned by plain name (`scout`,\n`verifier`, and so on). Ask for one in plain words, for example \"spawn the `verifier` agent with\nthis brief\", and wait for it to finish."
+    },
+    {
+      "id": "playbook-thread-cap",
+      "why": "Codex has its own concurrent-thread limit, default unknown.",
+      "type": "literal",
+      "in": ["skill:playbook"],
+      "find": "- Cap parallel builders at four. More than that and the merge costs more than the parallelism saves.",
+      "replace": "- Cap parallel builders at four. More than that and the merge costs more than the parallelism saves.\n  If Codex's own thread limit (`agents.max_concurrent_threads_per_session`) is lower, run the rest\n  in a later wave."
+    },
+    {
+      "id": "playbook-escalate-builder",
+      "why": "A custom agent file's model beats a spawn request, so a pinned builder cannot be bumped by asking.",
+      "type": "literal",
+      "in": ["skill:playbook"],
+      "find": "the package goes to a builder on the next tier up (Sonnet → Opus) with the\n  full failure history.",
+      "replace": "the package goes to a builder on the next tier up ({tier:sonnet} → {tier:opus}) with the\n  full failure history. The `builder` agent file pins its model, so spawn a `default` agent at that\n  model and give it the builder brief."
+    },
+    {
+      "id": "implement-main-model",
+      "why": "Codex has no separate main model setting to name.",
+      "type": "literal",
+      "in": ["skill:implement"],
+      "find": "(you, on the main model)",
+      "replace": "(you, the main thread)"
+    },
+    {
+      "id": "implement-load-playbook",
+      "why": "Codex invokes a skill explicitly as $name.",
+      "type": "literal",
+      "in": ["skill:implement"],
+      "find": "Load the `playbook` skill first;",
+      "replace": "Load the `playbook` skill first (`$playbook`);"
+    },
+    {
+      "id": "implement-agent-names",
+      "why": "No plugin namespace in Codex; spawn by plain name.",
+      "type": "literal",
+      "in": ["skill:implement"],
+      "find": "Agent names are `agentic-workflows:<role>` as a plugin and `<role>` when installed loose.",
+      "replace": "Spawn each agent by its plain name (\"spawn the `<role>` agent with this brief\") and wait for it."
+    },
+    {
+      "id": "implement-scout-spawn",
+      "why": "Say explicitly that Codex should spawn together and wait; it does not infer this.",
+      "type": "literal",
+      "in": ["skill:implement"],
+      "find": "Dispatch one to three `scout` agents, each with a disjoint question:",
+      "replace": "Spawn one to three `scout` agents in one request and wait for all of them. Each gets a disjoint\nquestion:"
+    },
+    {
+      "id": "implement-preloaded",
+      "why": "Agents load $playbook themselves; there is no preload.",
+      "type": "literal",
+      "in": ["skill:implement"],
+      "find": "the playbook (preloaded)",
+      "replace": "the playbook (`$playbook`)"
+    },
+    {
+      "id": "review-load-playbook",
+      "why": "Codex invokes a skill explicitly as $name.",
+      "type": "literal",
+      "in": ["skill:review"],
+      "find": "Load the `playbook` skill first.",
+      "replace": "Load the `playbook` skill first (`$playbook`)."
+    },
+    {
+      "id": "review-spawn-all",
+      "why": "Parallel spawn plus wait, and plain agent names instead of the plugin namespace.",
+      "type": "literal",
+      "in": ["skill:review"],
+      "find": "Dispatch all areas in one message so they\nrun in parallel. Agent names are `agentic-workflows:verifier` as a plugin, `verifier` when installed\nloose; see the playbook.",
+      "replace": "Spawn all areas in one request so\nthey run in parallel, and wait for all of them before compiling. Spawn each agent by its plain\nname, for example \"spawn the `verifier` agent\"; see the playbook."
+    },
+    {
+      "id": "review-scratch-builds",
+      "why": "Codex has no scratchpad; use a temp directory outside the repo.",
+      "type": "literal",
+      "in": ["skill:review"],
+      "find": "builds the binary into the scratchpad,",
+      "replace": "builds the binary into a temp directory outside the repo\n(`mktemp -d`),"
+    },
+    {
+      "id": "review-scratch-fixtures",
+      "why": "Same as above.",
+      "type": "literal",
+      "in": ["skill:review"],
+      "find": "and fixtures go in the scratchpad.",
+      "replace": "and fixtures go in that temp directory."
+    },
+    {
+      "id": "agent-scratch-name",
+      "why": "Codex has no scratchpad.",
+      "type": "literal",
+      "in": ["agent:verifier"],
+      "find": "build into the scratchpad directory named in the brief",
+      "replace": "build into the temp directory named in the brief (outside the repo)"
+    },
+    {
+      "id": "agent-scratch-desc",
+      "why": "Codex has no scratchpad.",
+      "type": "literal",
+      "in": ["agent:verifier"],
+      "find": "reproduces cheaply in the scratchpad when possible",
+      "replace": "reproduces cheaply in a temp directory outside the repo when possible"
+    },
+    {
+      "id": "tier-fable",
+      "why": "Tier names become Codex model names from tiers.json.",
+      "type": "regex",
+      "in": ["skill:*"],
+      "find": "\\bFable\\b",
+      "replace": "{tier:fable}"
+    },
+    {
+      "id": "tier-opus",
+      "why": "Same.",
+      "type": "regex",
+      "in": ["skill:*"],
+      "find": "\\bOpus\\b",
+      "replace": "{tier:opus}"
+    },
+    {
+      "id": "tier-sonnet",
+      "why": "Same.",
+      "type": "regex",
+      "in": ["skill:*"],
+      "find": "\\bSonnet\\b",
+      "replace": "{tier:sonnet}"
+    },
+    {
+      "id": "tier-haiku",
+      "why": "Same.",
+      "type": "regex",
+      "in": ["skill:*"],
+      "find": "\\bHaiku\\b",
+      "replace": "{tier:haiku}"
+    },
+    {
+      "id": "dedupe-model-pair",
+      "why": "'gpt-x and gpt-x' reads as a typo; keep one.",
+      "type": "regex",
+      "in": ["skill:*"],
+      "find": "(gpt-[\\w.-]+) and \\1\\b",
+      "replace": "\\1",
+      "optional": true
+    },
+    {
+      "id": "verb-dispatch-cap",
+      "why": "Codex wording is spawn.",
+      "type": "regex",
+      "in": ["skill:*"],
+      "find": "\\bDispatch\\b",
+      "replace": "Spawn",
+      "optional": true
+    },
+    {
+      "id": "verb-dispatch",
+      "why": "Codex wording is spawn.",
+      "type": "regex",
+      "in": ["skill:*"],
+      "find": "\\bdispatch\\b",
+      "replace": "spawn",
+      "optional": true
+    },
+    {
+      "id": "verb-dispatches",
+      "why": "Codex wording is spawn.",
+      "type": "regex",
+      "in": ["skill:*"],
+      "find": "\\bdispatches\\b",
+      "replace": "spawns",
+      "optional": true
+    },
+    {
+      "id": "slash-to-dollar",
+      "why": "Codex has no /name form for skills; guards future edits, matches nothing today.",
+      "type": "regex",
+      "in": ["skill:*", "agent:*"],
+      "find": "(?<![\\w./<>$-])/(playbook|implement|review)\\b(?![/.\\w-])",
+      "replace": "$\\1",
+      "optional": true
+    }
+  ]
+}

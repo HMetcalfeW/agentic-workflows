@@ -1,0 +1,17 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.codex/hooks/strip-attribution",
+            "timeout": 10,
+            "statusMessage": "Stripping Codex attribution"
+          }
+        ]
+      }
+    ]
+  }
+}

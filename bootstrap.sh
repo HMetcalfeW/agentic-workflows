@@ -1,15 +1,21 @@
 #!/usr/bin/env bash
 # Set up Claude Code config and shell wiring on macOS or Linux; safe to rerun.
-#   ./bootstrap.sh [--no-brew] [--skip-claude-install]
+#   ./bootstrap.sh [--no-brew] [--skip-claude-install] [--no-codex] [--git-hooks]
 # Installs the Brewfile and Claude Code, links CLAUDE.md, skills/ and agents/ into
 # $CLAUDE_DIR, merges claude/settings.json into its settings.json, and adds a source
-# line to your shell rc. Anything it replaces is moved to $CLAUDE_DIR/agentic-backups/<stamp>/.
+# line to your shell rc. When `codex` is installed it also configures Codex the same way
+# (see usage). Anything it replaces is moved to $CLAUDE_DIR/agentic-backups/<stamp>/.
 # A rerun with nothing to change creates and modifies nothing.
 #
 # CLAUDE_DIR           Claude config directory (default ~/.claude)
+# CODEX_HOME           Codex config directory (default ~/.codex), as Codex itself reads it
 # AGENTIC_OS           test only: stands in for `uname -s` (Darwin or Linux)
 # AGENTIC_BREW_PATHS   test only: colon-separated brew paths for the rc's shellenv line
 #                      (may be empty); the install step still uses PATH.
+# AGENTIC_CODEX        test only: path of the codex binary instead of the PATH lookup;
+#                      empty means codex is not installed.
+# AGENTIC_PYTHON       test only: colon-separated python candidates instead of the default
+#                      list; the config.toml step needs one with tomllib.
 set -euo pipefail
 
 # The builtin `pwd -P` keeps the case it was given; /bin/pwd returns the stored case,
@@ -24,9 +30,20 @@ MARKER="# agentic-workflows"
 UNCHANGED="Nothing was changed."
 USE_BREW=1
 SKIP_CLAUDE=0
+USE_CODEX=1
+USE_GIT_HOOKS=0
+CODEX_ON=0
+CODEX_DIR="${CODEX_HOME:-$HOME/.codex}"
+CODEX_DIR=${CODEX_DIR%/}
+HOOKS_MERGED=""
+LAST_BACKUP=""
 RC_NEW=""
 LINK_SRC=()
 LINK_DST=()
+COPY_SRC=()
+COPY_DST=()
+COPY_MODE=()
+NCOPY=0
 
 say() { printf '==> %s\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
@@ -34,13 +51,25 @@ die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
 usage() {
   cat <<'EOF'
-Usage: bootstrap.sh [--no-brew] [--skip-claude-install] [-h|--help]
+Usage: bootstrap.sh [--no-brew] [--skip-claude-install] [--no-codex] [--git-hooks] [-h|--help]
 
   --no-brew              skip Homebrew and Brewfile installs (jq must already be
                          installed). Claude Code is still installed from claude.ai
                          unless --skip-claude-install is also given.
   --skip-claude-install  do not run the remote Claude Code installer
+  --no-codex             do not configure Codex, even if `codex` is installed
+  --git-hooks            with Codex: also set the global git core.hooksPath to a copy
+                         of codex/git-hooks in the Codex directory, which strips Codex's
+                         Co-authored-by line from commit messages. Off by default; it
+                         changes git for every repo (see docs/codex.md). Refused, with
+                         nothing written, if any git config scope already sets it.
   -h, --help             show this help
+
+When `codex` is on PATH, bootstrap also links ~/.codex/AGENTS.md, the skills in
+~/.agents/skills and the agents, copies the exec rules and the attribution hook into
+~/.codex, merges the hook into ~/.codex/hooks.json and adds the agentic-workflows block to
+the top of ~/.codex/config.toml. CODEX_HOME replaces ~/.codex everywhere. Git config is
+never touched without --git-hooks.
 
 Packages are installed with `brew bundle install --no-upgrade`: formulae you
 already have are not upgraded.
@@ -51,10 +80,21 @@ for arg in "$@"; do
   case "$arg" in
     --no-brew) USE_BREW=0 ;;
     --skip-claude-install) SKIP_CLAUDE=1 ;;
+    --no-codex) USE_CODEX=0 ;;
+    --git-hooks) USE_GIT_HOOKS=1 ;;
     -h | --help) usage; exit 0 ;;
     *) printf 'error: unknown argument: %s\n\n' "$arg" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+case "$CODEX_DIR" in
+  /*) ;;
+  *) die "CODEX_HOME must be an absolute path, got '$CODEX_DIR'. $UNCHANGED" ;;
+esac
+# hooks.json spells the default location with ~, as Codex's own docs do; any other
+# CODEX_HOME is written out in full
+CODEX_CMD_DIR=""
+[ "$CODEX_DIR" = "$HOME/.codex" ] || CODEX_CMD_DIR=$CODEX_DIR
 
 require_jq() { # require_jq <hint>
   command -v jq >/dev/null 2>&1 || die "jq is required to merge settings.json but was not found; $1"
@@ -158,6 +198,8 @@ park_legacy() {
 }
 
 add_link() { LINK_SRC+=("$1"); LINK_DST+=("$2"); }
+# add_copy <source> <target> <mode>: installed as a regular file, not a link
+add_copy() { COPY_SRC[NCOPY]=$1; COPY_DST[NCOPY]=$2; COPY_MODE[NCOPY]=$3; NCOPY=$((NCOPY + 1)); }
 
 # Backups go under $CLAUDE_DIR/agentic-backups/<stamp>/: outside the folders Claude loads,
 # and not in backups/, which Claude Code keeps for itself.
@@ -167,8 +209,17 @@ backup_dest() { # backup_dest <relative-name>
   mkdir -p "$(dirname "$dest")"
   printf '%s\n' "$dest"
 }
-backup_copy() { local d; d=$(backup_dest "$2"); cp -p "$1" "$d"; say "backed up $1 to $d"; }
-backup_move() { local d; d=$(backup_dest "${1#"$CLAUDE_DIR"/}"); mv "$1" "$d"; say "backed up $1 to $d"; }
+backup_copy() { local d; d=$(backup_dest "$2"); cp -p "$1" "$d"; LAST_BACKUP=$d; say "backed up $1 to $d"; }
+backup_move() {
+  local rel d
+  case "$1" in
+    "$CLAUDE_DIR"/*) rel=${1#"$CLAUDE_DIR"/} ;;
+    "$HOME"/*) rel="home/${1#"$HOME"/}" ;;
+    "$CODEX_DIR"/*) rel="codex-home/${1#"$CODEX_DIR"/}" ;;
+    *) rel="other/$(basename "$1")" ;;
+  esac
+  d=$(backup_dest "$rel"); mv "$1" "$d"; say "backed up $1 to $d"
+}
 
 link() { # link <source> <target>
   local src=$1 dst=$2
@@ -176,6 +227,44 @@ link() { # link <source> <target>
   if [ -L "$dst" ] && { [ "$(readlink "$dst")" = "$src" ] || [ "$dst" -ef "$src" ]; }; then return; fi
   if [ -e "$dst" ] || [ -L "$dst" ]; then backup_move "$dst"; fi
   ln -s "$src" "$dst"; say "linked $dst"
+}
+
+# copy_file <source> <target> <mode>: the target becomes a regular file with the source's
+# content. Nothing is touched when it already matches; a different file or a link is
+# moved to the backups first.
+copy_file() {
+  local src=$1 dst=$2 mode=$3
+  mkdir -p "$(dirname "$dst")"
+  if [ -f "$dst" ] && [ ! -L "$dst" ] && cmp -s "$src" "$dst"; then
+    if [ "$mode" = 755 ] && [ ! -x "$dst" ]; then chmod 755 "$dst"; say "made $dst executable"; fi
+    return
+  fi
+  if [ -e "$dst" ] || [ -L "$dst" ]; then backup_move "$dst"; fi
+  cp "$src" "$dst"; chmod "$mode" "$dst"; say "installed $dst"
+}
+
+# dir_sig <dir>: one line per entry, so two directories match when their names, link
+# targets and file contents match (the same function is in scripts/doctor.sh)
+dir_sig() {
+  local p
+  (cd "$1" && find . -mindepth 1 | LC_ALL=C sort | while IFS= read -r p; do
+    if [ -L "$p" ]; then printf '%s -> %s\n' "$p" "$(readlink "$p")"
+    elif [ -d "$p" ]; then printf '%s/\n' "$p"
+    else printf '%s %s\n' "$p" "$(cksum < "$p")"; fi
+  done)
+}
+
+# sync_git_hooks: ~/.codex/git-hooks is a copy of codex/git-hooks (links stay relative), so
+# core.hooksPath does not depend on where this checkout lives
+sync_git_hooks() {
+  local src="$REPO/codex/git-hooks" dst="$CODEX_DIR/git-hooks"
+  if [ -d "$dst" ] && [ ! -L "$dst" ] && [ "$(dir_sig "$src")" = "$(dir_sig "$dst")" ]; then
+    if [ ! -x "$dst/_dispatch" ]; then chmod 755 "$dst/_dispatch"; say "made $dst/_dispatch executable"; fi
+    return
+  fi
+  if [ -e "$dst" ] || [ -L "$dst" ]; then backup_move "$dst"; fi
+  mkdir -p "$CODEX_DIR"
+  cp -R -P "$src" "$dst"; chmod 755 "$dst/_dispatch"; say "installed $dst"
 }
 
 # Repo keys fill gaps and existing values win. The permission lists are unioned, then
@@ -317,6 +406,332 @@ wire_shell() {
   update_rc "$rc" "$line" "$brew_line"
 }
 
+# ---- Codex ----
+
+codex_bin() { # prints the codex path, or nothing
+  if [ -n "${AGENTIC_CODEX+set}" ]; then
+    if [ -n "$AGENTIC_CODEX" ] && [ -x "$AGENTIC_CODEX" ]; then printf '%s\n' "$AGENTIC_CODEX"; fi
+    return 0
+  fi
+  command -v codex 2>/dev/null || true
+}
+
+# Same targets, in the same order, as check_codex in scripts/doctor.sh. Skills, agents and
+# AGENTS.md are links, so a pull updates them. The hook and the rules are copies, so a
+# checkout (or a branch switch in it) cannot change what Codex runs between bootstraps.
+plan_codex() {
+  local s a
+  add_link "$REPO/claude/CLAUDE.md" "$CODEX_DIR/AGENTS.md"
+  for s in "$REPO"/codex/skills/*/; do
+    [ -e "$s" ] && add_link "${s%/}" "$HOME/.agents/skills/$(basename "$s")"
+  done
+  for a in "$REPO"/codex/agents/*.toml; do
+    [ -e "$a" ] && add_link "$a" "$CODEX_DIR/agents/$(basename "$a")"
+  done
+  [ -e "$REPO/codex/rules/agentic.rules" ] && add_copy "$REPO/codex/rules/agentic.rules" "$CODEX_DIR/rules/agentic.rules" 644
+  [ -e "$REPO/codex/hooks/strip-attribution" ] && add_copy "$REPO/codex/hooks/strip-attribution" "$CODEX_DIR/hooks/strip-attribution" 755
+  return 0
+}
+
+# gitconfig_path: the file `git config --global` writes
+gitconfig_path() {
+  local x
+  if [ -n "${GIT_CONFIG_GLOBAL:-}" ]; then printf '%s\n' "$GIT_CONFIG_GLOBAL"; return; fi
+  x="${XDG_CONFIG_HOME:-$HOME/.config}/git/config"
+  if [ ! -e "$HOME/.gitconfig" ] && [ -e "$x" ]; then printf '%s\n' "$x"; else printf '%s\n' "$HOME/.gitconfig"; fi
+}
+
+validate_codex_hooks() {
+  local f="$CODEX_DIR/hooks.json"
+  [ -s "$f" ] || return 0
+  jq -e 'type == "object" and ((.hooks // {}) | type == "object" and all(.[]; type == "array"))' "$f" >/dev/null 2>&1 \
+    || die "$f is not a JSON object whose \"hooks\" holds arrays per event; fix or move it, then rerun. $UNCHANGED"
+}
+
+# Keeps every existing hook. A fragment entry is added to its event only if no entry there
+# already runs one of its commands (a leading ~ counts as $HOME). With a CODEX_HOME other
+# than ~/.codex, the fragment's ~/.codex/ commands are rewritten to that directory.
+merge_hooks() { # merge_hooks <fragment> <existing|/dev/null>
+  jq -n --slurpfile frag "$1" --slurpfile user "$2" --arg home "$HOME" --arg cdir "$CODEX_CMD_DIR" '
+    def norm: if startswith("~/") then $home + .[1:] else . end;
+    def place: if $cdir != "" and startswith("~/.codex/") then $cdir + .[8:] else . end;
+    ($frag[0] | .hooks |= map_values(map(.hooks |= map(if has("command") then .command |= place else . end)))) as $f
+    | ($user[0] // {}) as $u
+    | reduce ($f.hooks | to_entries[]) as $e ($u;
+        reduce $e.value[] as $g (.;
+          [$g.hooks[]?.command // empty | norm] as $cmds
+          | if ((.hooks[$e.key] // []) | any(.[]?.hooks[]?; ((.command // "") | norm) as $c | $cmds | any(. == $c)))
+            then .
+            else .hooks[$e.key] = ((.hooks[$e.key] // []) + [$g])
+            end))
+  '
+}
+
+# Runs the pure merge before anything is written, so a hooks.json the merge cannot handle
+# stops bootstrap with nothing changed. Sets HOOKS_MERGED.
+prepare_codex_hooks() {
+  local f="$CODEX_DIR/hooks.json" frag="$REPO/codex/hooks/hooks.fragment.json" src=/dev/null
+  validate_codex_hooks
+  [ -f "$frag" ] || return 0
+  [ -s "$f" ] && src=$f
+  HOOKS_MERGED=$(merge_hooks "$frag" "$src") \
+    || die "$f cannot be merged with the attribution hook (an entry under hooks is not an object?); fix or move it, then rerun. $UNCHANGED"
+}
+
+apply_codex_hooks() {
+  local f="$CODEX_DIR/hooks.json" frag="$REPO/codex/hooks/hooks.fragment.json"
+  [ -f "$frag" ] || return 0
+  if [ -s "$f" ]; then
+    if [ "$(jq -S . "$f")" = "$(printf '%s\n' "$HOOKS_MERGED" | jq -S .)" ]; then
+      say "Codex hooks already up to date: $f"; return
+    fi
+    backup_copy "$f" "$(codex_backup_rel hooks.json)"
+  fi
+  mkdir -p "$CODEX_DIR"
+  printf '%s\n' "$HOOKS_MERGED" > "$f"; say "merged hooks into $f"
+  say "Codex asks you to review new hooks in /hooks before they run"
+}
+
+# find_python: prints a python3 that has tomllib (3.11+), or nothing
+find_python() {
+  local c candidates
+  if [ -n "${AGENTIC_PYTHON+set}" ]; then
+    IFS=: read -r -a candidates <<< "$AGENTIC_PYTHON" || true
+  else
+    candidates=(python3 /opt/homebrew/bin/python3 python3.14 python3.13 python3.12 python3.11)
+  fi
+  for c in ${candidates[@]+"${candidates[@]}"}; do
+    if [ -n "$c" ] && command -v "$c" >/dev/null 2>&1 && "$c" -c 'import tomllib' >/dev/null 2>&1; then
+      printf '%s\n' "$c"; return
+    fi
+  done
+}
+
+# codex_config_py <python> <config> <block> [<out>]: prints noop, insert or replace (and writes
+# the new text to <out> unless noop); or prints "refuse <why>" and exits 3.
+codex_config_py() {
+  local py=$1
+  shift
+  "$py" -I - "$@" <<'PY'
+import sys, tomllib
+
+BEGIN = "# >>> agentic-workflows >>>"
+END = "# <<< agentic-workflows <<<"
+TOP_KEYS = ("default_permissions", "project_doc_fallback_filenames", "project_doc_max_bytes", "sandbox_mode")
+
+
+def refuse(why):
+    print("refuse " + why.replace("\n", " "))
+    sys.exit(3)
+
+
+def parse(text, kind="parse"):
+    try:
+        return tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
+        refuse(kind + " " + str(e))
+
+
+cfg, blk = sys.argv[1], sys.argv[2]
+out = sys.argv[3] if len(sys.argv) > 3 else None
+with open(blk, encoding="utf-8") as f:
+    block = f.read()
+if not block.endswith("\n"):
+    block += "\n"
+try:
+    with open(cfg, "rb") as f:
+        text = f.read().decode("utf-8")
+except FileNotFoundError:
+    text = ""
+except UnicodeDecodeError as e:
+    refuse("parse " + str(e))
+parse(text)
+
+lines = text.split("\n")
+begins = [i for i, l in enumerate(lines) if l.rstrip("\r") == BEGIN]
+ends = [i for i, l in enumerate(lines) if l.rstrip("\r") == END]
+if len(begins) != len(ends) or len(begins) > 1 or (begins and ends[0] < begins[0]):
+    refuse("markers")
+managed = [BEGIN] + block.split("\n")[:-1] + [END]
+
+outside = text
+if begins:
+    b, e = begins[0], ends[0]
+    outside = "\n".join(lines[:b] + lines[e + 1:])
+d = parse(outside, "markers")
+for k in TOP_KEYS:
+    if k in d:
+        refuse("conflict " + k)
+if isinstance(d.get("permissions"), dict) and "agentic" in d["permissions"]:
+    refuse("conflict permissions.agentic")
+
+if begins:
+    status = "noop" if [l.rstrip("\r") for l in lines[b:e + 1]] == managed else "replace"
+    new = "\n".join(lines[:b] + managed + lines[e + 1:])
+else:
+    status = "insert"
+    new = "\n".join(managed) + "\n" + ("\n" + text if text else "")
+# the user's file is valid; if the block does not fit in front of it, say so
+# (the usual cause is a [permissions] table, which the block's dotted keys would redefine)
+try:
+    nd = tomllib.loads(new)
+except tomllib.TOMLDecodeError as e:
+    refuse("merge " + ("permissions" if isinstance(d.get("permissions"), dict) else str(e)))
+if nd.get("default_permissions") != "agentic" or "agentic" not in nd.get("permissions", {}):
+    refuse("placement")
+if out and status != "noop":
+    with open(out, "wb") as f:
+        f.write(new.encode("utf-8"))
+print(status)
+PY
+}
+
+# codex_backup_rel <name>: where a backup of a file in the Codex directory goes
+codex_backup_rel() {
+  case "$CODEX_DIR" in
+    "$HOME"/*) printf 'home/%s/%s\n' "${CODEX_DIR#"$HOME"/}" "$1" ;;
+    *) printf 'codex-home/%s\n' "$1" ;;
+  esac
+}
+
+restore_config() { # restore_config <config> <backup|""> <existed 0|1>
+  if [ -n "$2" ]; then cat "$2" > "$1"; elif [ "$3" = 1 ]; then : > "$1"; else rm -f "$1"; fi
+}
+
+apply_codex_config() {
+  local cfg="$CODEX_DIR/config.toml" blk="$REPO/codex/config.block.toml" py res rc new bak="" existed=0
+  [ -f "$blk" ] || return 0
+  py=$(find_python)
+  if [ -z "$py" ]; then
+    warn "no python3 with tomllib (3.11+) found; $cfg was not changed. Add the contents of $blk to the top of it by hand."
+    return 0
+  fi
+  rc=0; res=$(codex_config_py "$py" "$cfg" "$blk") || rc=$?
+  case "$res" in
+    noop) say "Codex config already up to date: $cfg"; return 0 ;;
+    insert | replace) ;;
+    "refuse parse "*) warn "$cfg does not parse as TOML (${res#refuse parse }); skipped the config step and left the file unchanged. Fix it, then rerun."; return 0 ;;
+    "refuse conflict "*) warn "$cfg sets ${res#refuse conflict } outside the agentic-workflows block; skipped the config step and left the file unchanged. Remove that key or merge $blk by hand."; return 0 ;;
+    "refuse merge permissions") warn "$cfg defines [permissions], and the agentic-workflows block sets permissions.agentic.* at the top level, so TOML would reject the merged file; skipped the config step and left the file unchanged. Merge $blk by hand."; return 0 ;;
+    "refuse merge "*) warn "$cfg is valid TOML but the agentic-workflows block does not fit in front of it (${res#refuse merge }); skipped the config step and left the file unchanged. Merge $blk by hand."; return 0 ;;
+    "refuse markers"*) warn "$cfg has an unpaired or repeated agentic-workflows marker line; skipped the config step and left the file unchanged. Fix the markers, then rerun."; return 0 ;;
+    "refuse placement") warn "$cfg: the agentic-workflows block is below a [table] header, where its keys would join that table; skipped the config step and left the file unchanged. Move the block to the top of the file."; return 0 ;;
+    *) warn "could not read $cfg (exit $rc); skipped the config step and left the file unchanged."; return 0 ;;
+  esac
+  new=$(mktemp "${TMPDIR:-/tmp}/agentic-config.XXXXXX") || { warn "mktemp failed; skipped the Codex config step"; return 0; }
+  if ! codex_config_py "$py" "$cfg" "$blk" "$new" >/dev/null; then
+    rm -f "$new"; warn "could not prepare $cfg; skipped the config step and left the file unchanged."; return 0
+  fi
+  mkdir -p "$CODEX_DIR"
+  if [ -e "$cfg" ]; then existed=1; fi
+  if [ -s "$cfg" ]; then backup_copy "$cfg" "$(codex_backup_rel config.toml)"; bak=$LAST_BACKUP; fi
+  if [ "$existed" = 1 ]; then cat "$new" > "$cfg"; else (umask 077; cat "$new" > "$cfg"); fi
+  rm -f "$new"
+  # the file must still parse, with our keys at the top level
+  if [ "$(codex_config_py "$py" "$cfg" "$blk" 2>/dev/null || true)" != noop ]; then
+    restore_config "$cfg" "$bak" "$existed"
+    warn "$cfg did not validate after the edit; restored it from the backup."
+    return 0
+  fi
+  if [ "$res" = insert ]; then say "inserted agentic-workflows block into $cfg"; else say "updated agentic-workflows block in $cfg"; fi
+}
+
+# collect_hooks_paths: prints every core.hooksPath value that applies outside any repo
+# (run from /, so no repo-local config and no gitdir: condition counts), one per line:
+# the effective lookup over all scopes (system, global, includes, GIT_CONFIG_* variables),
+# the global file with its includes, and the files named by any [includeIf] in the system
+# and global configs, whatever the condition, since it may match inside some repo.
+# Returns git's exit status when the main lookup fails for a reason other than "not set".
+collect_hooks_paths() {
+  local rc=0 scope base rec val
+  (cd / && git config --get-all --type=path core.hooksPath) || rc=$?
+  [ "$rc" -le 1 ] || return "$rc"
+  (cd / && git config --global --includes --get-all --type=path core.hooksPath 2>/dev/null) || true
+  for scope in --system --global; do
+    if [ "$scope" = --global ]; then base=$(dirname "$(gitconfig_path)"); else base=$(dirname "${GIT_CONFIG_SYSTEM:-/etc/gitconfig}"); fi
+    while IFS= read -r -d '' rec; do
+      val=${rec#*$'\n'}
+      [ -n "$val" ] || continue
+      case "$val" in /*) ;; *) val="$base/$val" ;; esac
+      (cd / && git config --file "$val" --includes --get-all --type=path core.hooksPath 2>/dev/null) || true
+    done < <(cd / && git config "$scope" --null --type=path --get-regexp '^includeif\..*\.path$' 2>/dev/null)
+  done
+  return 0
+}
+
+# is_our_hooks_path <value>: the value is our copy (or the same directory under another name)
+is_our_hooks_path() {
+  local want="$CODEX_DIR/git-hooks"
+  [ "$1" = "$want" ] || { [ -d "$1" ] && [ -d "$want" ] && [ "$1" -ef "$want" ]; }
+}
+
+# classify_hooks_path: sets HP_FOREIGN (first value that is not ours, or empty) and HP_OURS
+# (1 when some scope holds our copy). Returns non-zero when git could not be read.
+classify_hooks_path() {
+  local vals rc=0 v
+  HP_FOREIGN=""; HP_OURS=0
+  vals=$(collect_hooks_paths) || rc=$?
+  [ "$rc" -eq 0 ] || return "$rc"
+  while IFS= read -r v; do
+    [ -n "$v" ] || continue
+    if is_our_hooks_path "$v"; then HP_OURS=1; elif [ -z "$HP_FOREIGN" ]; then HP_FOREIGN=$v; fi
+  done <<EOF
+$vals
+EOF
+  return 0
+}
+
+# --git-hooks: refuse when any scope already sets core.hooksPath to something else; otherwise
+# install the copy and set the global value.
+apply_git_hooks() {
+  local want="$CODEX_DIR/git-hooks" gc rc=0
+  [ -d "$REPO/codex/git-hooks" ] || return 0
+  if ! command -v git >/dev/null 2>&1; then
+    warn "git not found; core.hooksPath was not set. Copy $REPO/codex/git-hooks somewhere and point it there by hand."
+    return 0
+  fi
+  classify_hooks_path || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    warn "could not read the git config (git exit $rc); core.hooksPath was not set and nothing was installed."
+    return 0
+  fi
+  if [ -n "$HP_FOREIGN" ]; then
+    warn "core.hooksPath is already $HP_FOREIGN; left it alone and installed nothing, so commit messages keep Codex attribution. To chain, call $REPO/codex/git-hooks/commit-msg \"\$1\" from your own commit-msg hook."
+    return 0
+  fi
+  sync_git_hooks
+  if [ "$HP_OURS" = 1 ]; then
+    say "core.hooksPath already set to $want"
+    return 0
+  fi
+  gc=$(gitconfig_path)
+  if [ -s "$gc" ]; then backup_copy "$gc" "home/$(basename "$gc")"; fi
+  git config --global core.hooksPath "$want" || die "git config --global core.hooksPath failed; see backups above."
+  say "set core.hooksPath to $want in $gc"
+}
+
+# Without --git-hooks git config is never written. A copy that an earlier --git-hooks
+# installed is kept current; otherwise the hint is printed at the end of the run.
+HINT_GIT_HOOKS=0
+plain_git_hooks() {
+  [ -d "$REPO/codex/git-hooks" ] || return 0
+  command -v git >/dev/null 2>&1 || return 0
+  classify_hooks_path 2>/dev/null || return 0
+  if [ "$HP_OURS" = 1 ] && [ -z "$HP_FOREIGN" ]; then sync_git_hooks
+  elif [ -z "$HP_FOREIGN" ]; then HINT_GIT_HOOKS=1; fi
+}
+
+apply_codex() {
+  local i=0
+  while [ "$i" -lt "$NCOPY" ]; do
+    copy_file "${COPY_SRC[$i]}" "${COPY_DST[$i]}" "${COPY_MODE[$i]}"
+    i=$((i + 1))
+  done
+  apply_codex_hooks
+  apply_codex_config
+  if [ "$USE_GIT_HOOKS" = 1 ]; then apply_git_hooks; else plain_git_hooks; fi
+}
+
 # preflight: checks only, so a failure here changes nothing
 add_link "$REPO/claude/CLAUDE.md" "$CLAUDE_DIR/CLAUDE.md"
 for s in "$REPO"/skills/*/; do
@@ -325,13 +740,24 @@ done
 for a in "$REPO"/agents/*.md; do
   [ -e "$a" ] && add_link "$a" "$CLAUDE_DIR/agents/$(basename "$a")"
 done
+if [ "$USE_CODEX" = 1 ] && [ -n "$(codex_bin)" ]; then CODEX_ON=1; plan_codex; fi
 for i in "${!LINK_DST[@]}"; do guard "${LINK_DST[$i]}" "${LINK_SRC[$i]}"; done
+i=0
+while [ "$i" -lt "$NCOPY" ]; do guard "${COPY_DST[$i]}" "${COPY_SRC[$i]}"; i=$((i + 1)); done
 guard "$CLAUDE_DIR/settings.json"
 guard "$CLAUDE_DIR/agentic-backups/$STAMP/x"
+if [ "$CODEX_ON" = 1 ]; then
+  guard "$CODEX_DIR/config.toml"
+  guard "$CODEX_DIR/hooks.json"
+  if [ "$USE_GIT_HOOKS" = 1 ]; then guard "$(gitconfig_path)"; guard "$CODEX_DIR/git-hooks/_dispatch"; fi
+fi
 if [ "$USE_BREW" = 0 ]; then
   require_jq "install it (macOS: brew install jq; Debian/Ubuntu: sudo apt install jq) or rerun without --no-brew."
 fi
-if command -v jq >/dev/null 2>&1; then validate_settings; fi
+if command -v jq >/dev/null 2>&1; then
+  validate_settings
+  if [ "$CODEX_ON" = 1 ]; then prepare_codex_hooks; fi
+fi
 
 # packages
 if [ "$USE_BREW" = 1 ]; then
@@ -350,6 +776,7 @@ if [ "$USE_BREW" = 1 ]; then
   UNCHANGED="brew bundle already ran; nothing else was changed."
   require_jq "brew bundle did not install it; check that the Brewfile lists jq and brew's bin directory is on PATH."
   validate_settings
+  if [ "$CODEX_ON" = 1 ]; then prepare_codex_hooks; fi
 fi
 
 # Claude Code
@@ -370,7 +797,17 @@ park_legacy "$CLAUDE_DIR/agents"
 for i in "${!LINK_DST[@]}"; do link "${LINK_SRC[$i]}" "${LINK_DST[$i]}"; done
 apply_settings
 
+# Codex config (its links were made above)
+if [ "$CODEX_ON" = 1 ]; then
+  apply_codex
+elif [ "$USE_CODEX" = 1 ]; then
+  say "codex not found; skipping Codex setup (install it, then rerun)"
+fi
+
 # shell rc
 wire_shell
 
+if [ "$HINT_GIT_HOOKS" = 1 ]; then
+  say "to strip Codex's Co-authored-by line from commits run ./bootstrap.sh --git-hooks (sets global core.hooksPath; see docs/codex.md)"
+fi
 say "done. Open a new shell, then run: $REPO/scripts/doctor.sh"

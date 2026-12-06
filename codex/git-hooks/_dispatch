@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Dispatcher behind every symlink in this directory. bootstrap.sh --git-hooks copies the
+# directory to ~/.codex/git-hooks and points the global core.hooksPath at the copy.
+# 1. For commit-msg and prepare-commit-msg, drop Codex's attribution lines from the message file.
+# 2. Run the repository's own hook of the same name, if there is one, with all
+#    arguments, stdin and exit status passed through.
+# Strips unconditionally and reads no environment variables.
+set -u
+
+name=${0##*/}
+case $name in
+  _*) exit 0 ;;
+esac
+
+# Exit 0 and rewrite the file only when a line was removed; exit 3 when nothing matched.
+# Trailing blank lines are trimmed only in that case, so other messages stay byte-identical.
+# shellcheck disable=SC2016 # awk program, nothing to expand
+strip_awk='
+function trim(s) { sub(/^[ \t\r]+/, "", s); sub(/[ \t\r]+$/, "", s); return s }
+function codex_line(s,   t) {
+  t = tolower(trim(s))
+  return (t ~ /^co-authored-by:[ \t]*codex[ \t]*<noreply@openai\.com>$/ ||
+          t ~ /^generated with \[codex\]\(https:\/\/openai\.com\/codex\/\)\.?$/)
+}
+{ line[NR] = $0 }
+END {
+  kept = 0
+  for (i = 1; i <= NR; i++) if (!codex_line(line[i])) keep[++kept] = line[i]
+  if (kept == NR) exit 3
+  while (kept > 0 && keep[kept] ~ /^[ \t\r]*$/) kept--
+  for (i = 1; i <= kept; i++) print keep[i]
+}'
+
+strip_attribution() {
+  local file=$1 tmp
+  [ -f "$file" ] && [ -w "$file" ] || return 0
+  tmp=$(mktemp 2>/dev/null) || return 0
+  if LC_ALL=C awk "$strip_awk" "$file" >"$tmp" 2>/dev/null; then
+    cat "$tmp" >"$file"
+  fi
+  rm -f "$tmp"
+  return 0
+}
+
+# git rev-parse --git-path honours core.hooksPath, so it would return this
+# dispatcher again. Use the common git dir, and skip any candidate that is us.
+repo_hook() {
+  local dir cand
+  for dir in "$(git rev-parse --git-common-dir 2>/dev/null)" "${GIT_DIR:-}"; do
+    [ -n "$dir" ] || continue
+    cand=$dir/hooks/$name
+    if [ -f "$cand" ] && [ -x "$cand" ] && ! [ "$cand" -ef "$0" ]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+case $name in
+  commit-msg | prepare-commit-msg)
+    [ -n "${1:-}" ] && strip_attribution "$1"
+    ;;
+esac
+
+if hook=$(repo_hook); then
+  exec "$hook" "$@"
+fi
+exit 0

@@ -1,0 +1,215 @@
+# Codex command policy, translated from claude/settings.json.
+# Install as ~/.codex/rules/agentic.rules. Strictest decision wins.
+# Test: codex/tests/rules-check.sh
+#
+# READ THIS FIRST: in Codex, `allow` means "run outside the sandbox, no prompt". A rule
+# that allows a command also allows every flag that command takes, because a prefix rule
+# matches leading tokens only: it cannot exclude a flag that comes later and there is no
+# exact-command form. So an allowed fd, rg, go test, make, git log or jq could run
+# arbitrary commands or write files unprompted through flags no prefix rule can name
+# (`fd -x`, `rg --pre`, `go test -exec`, `git log --output`, `jq` reading env). That is why
+# fd, rg, tree, jq, git log/show/diff, go test/vet and make have NO rule below: they run in
+# the sandbox under the default approval policy. Only commands whose every flag is
+# harmless unsandboxed are allowed (see the allow section). The Claude policy has the same
+# class of gap for flags its deny list does not name, but its allow runs under Claude's own
+# permission modes, so it prompts differently; see docs/permissions.md.
+#
+# Other limits of prefix_rule versus the Claude globs:
+# - Rules match only a command's leading tokens. A flag that Claude denies in any
+#   position (fd -x, rg --pre, git add -p, go test -exec, push --force after a
+#   branch name) is covered here only when it is the first argument, or follows
+#   origin/upstream for push. `git add file.go -p` and `git add . --patch` therefore
+#   still match the allow rule for `git add`, and so does a pathspec file given after the
+#   first argument; `tree --fromfile` (denied by Claude) has no rule either way.
+# - A flag cannot be matched as a token prefix, so --force-with-lease=ref,
+#   --output=x, --exec=cmd, -vettool=x, -ldflags=x and +refspec pushes are not
+#   caught. The git diff/log/show --output and --ext-diff denies are dropped.
+# - No substring or path matching: the Claude denies on .ssh, .aws, .gnupg,
+#   .config/gh and .env arguments, and on jq env/ENV or gh --jq env, have no
+#   equivalent. The filesystem deny list in config.block.toml covers sandboxed
+#   commands only, so it does not apply to anything allowed here.
+# - `git branch` is allowed only for --show-current and --list, because a leading
+#   -v, -vv, -a or -r would also allow a later -D (`git branch -v -D x` deletes).
+# - The flag-based asks (go test -cpuprofile, -trace, -outputdir) are not expressible.
+# - Git options before the subcommand (git -C d push --force) match nothing here.
+#   That is the same gap the Claude policy has.
+
+# ---- forbidden ----
+
+prefix_rule(
+    pattern = ["git", "push", ["--force", "-f", "-uf", "-fu", "--force-with-lease", "--force-if-includes"]],
+    decision = "forbidden",
+    justification = "Force-push is blocked. Push normally, or ask the owner.",
+    match = ["git push --force", "git push -f", "git push --force-with-lease"],
+    not_match = ["git push origin main"],
+)
+
+prefix_rule(
+    pattern = ["git", "push", ["origin", "upstream"], ["--force", "-f", "-uf", "-fu", "--force-with-lease", "--force-if-includes"]],
+    decision = "forbidden",
+    justification = "Force-push is blocked. Push normally, or ask the owner.",
+    match = ["git push origin --force", "git push upstream -f"],
+    not_match = ["git push origin main"],
+)
+
+prefix_rule(
+    pattern = ["rm", ["-rf", "-fr", "-Rf", "-fR", "-r", "-R"], ["/", "/*", "~", "~/", "~/*"]],
+    decision = "forbidden",
+    justification = "Deleting / or the home directory is blocked.",
+    match = ["rm -rf /", "rm -rf ~", "rm -fr /", "rm -r ~/"],
+    not_match = ["rm -rf build", "rm -rf ./tmp"],
+)
+
+# First-argument forms of the Claude flag denies. They run commands or write files.
+prefix_rule(
+    pattern = ["fd", ["-x", "-X", "--exec", "--exec-batch"]],
+    decision = "forbidden",
+    justification = "fd exec flags run arbitrary commands.",
+    match = ["fd -x rm", "fd --exec-batch cat"],
+    not_match = ["fd -e go", "fd pattern"],
+)
+
+prefix_rule(
+    pattern = ["rg", ["--pre", "--hostname-bin"]],
+    decision = "forbidden",
+    justification = "rg --pre and --hostname-bin run arbitrary commands.",
+    match = ["rg --pre cat foo", "rg --hostname-bin x foo"],
+    not_match = ["rg foo", "rg --files"],
+)
+
+prefix_rule(
+    pattern = ["tree", ["-o", "-H"]],
+    decision = "forbidden",
+    justification = "tree -o and -H write files.",
+    match = ["tree -o out.txt", "tree -H ."],
+    not_match = ["tree -L 2"],
+)
+
+prefix_rule(
+    pattern = ["jq", ["-f", "--from-file", "--rawfile", "--slurpfile", "--argfile"]],
+    decision = "forbidden",
+    justification = "jq file-reading flags can read arbitrary files.",
+    match = ["jq -f prog.jq", "jq --rawfile x /etc/hosts ."],
+    not_match = ["jq . file.json", "jq -r .name file.json"],
+)
+
+prefix_rule(
+    pattern = ["go", ["test", "vet"], ["-exec", "-toolexec", "-overlay", "-vettool", "-ldflags", "-gcflags", "-asmflags", "-gccgoflags", "-compiler"]],
+    decision = "forbidden",
+    justification = "This go flag runs or injects arbitrary tooling.",
+    match = ["go test -exec foo ./...", "go vet -vettool x ./..."],
+    not_match = ["go test ./...", "go vet ./..."],
+)
+
+prefix_rule(
+    pattern = ["go", "test", ["-c", "-o"]],
+    decision = "forbidden",
+    justification = "go test -c and -o write build output.",
+    match = ["go test -c", "go test -o out ./..."],
+    not_match = ["go test -run Foo ./..."],
+)
+
+# ---- prompt ----
+
+prefix_rule(
+    pattern = ["git", ["commit", "push", "reset", "clean", "checkout", "restore", "rebase", "merge", "tag"]],
+    decision = "prompt",
+    justification = "This changes history, the index, the worktree or a remote. Confirm first.",
+    match = ["git commit -m x", "git push origin main", "git reset --hard", "git clean -fd", "git checkout main", "git restore f", "git rebase main", "git merge main", "git tag v1"],
+    not_match = ["git status", "git diff"],
+)
+
+prefix_rule(
+    pattern = ["git", "branch", ["-d", "-D", "--delete"]],
+    decision = "prompt",
+    justification = "Deleting a branch. Confirm first.",
+    match = ["git branch -D old", "git branch -d old", "git branch --delete old"],
+    not_match = ["git branch --list", "git branch -v"],
+)
+
+prefix_rule(
+    pattern = ["git", "worktree", ["remove", "prune"]],
+    decision = "prompt",
+    justification = "Removing a worktree. Confirm first.",
+    match = ["git worktree remove ../wt", "git worktree prune"],
+    not_match = ["git worktree list"],
+)
+
+prefix_rule(
+    pattern = ["git", "add", ["-p", "--patch", "-i", "--interactive", "-e", "--edit", "--pathspec-from-file"]],
+    decision = "prompt",
+    justification = "Interactive or file-driven add. Confirm first.",
+    match = ["git add -p", "git add -i", "git add --edit"],
+    not_match = ["git add .", "git add file.go"],
+)
+
+prefix_rule(
+    pattern = ["gh", "pr", ["create", "edit", "merge"]],
+    decision = "prompt",
+    justification = "This publishes or changes a pull request. Confirm first.",
+    match = ["gh pr create --title x", "gh pr edit 1", "gh pr merge 1"],
+    not_match = ["gh pr view 1", "gh pr list"],
+)
+
+prefix_rule(
+    pattern = ["go", "test", ["-cpuprofile", "-memprofile", "-blockprofile", "-mutexprofile", "-coverprofile", "-trace", "-outputdir"]],
+    decision = "prompt",
+    justification = "go test flag that writes files. Confirm first.",
+    match = ["go test -trace t.out ./...", "go test -coverprofile c.out ./..."],
+    not_match = ["go test ./..."],
+)
+
+prefix_rule(
+    pattern = ["go", "vet", "-fix"],
+    decision = "prompt",
+    justification = "go vet -fix rewrites source. Confirm first.",
+    match = ["go vet -fix ./..."],
+    not_match = ["go vet ./..."],
+)
+
+# ---- allow ----
+# Runs unsandboxed and unprompted: keep this list to commands that are harmless with any
+# flags. git add stays because every commit needs it and a prompt for each one would make
+# the workflow unusable; its flag gap is listed in the header.
+
+prefix_rule(
+    pattern = ["git", ["status", "add"]],
+    decision = "allow",
+    match = ["git status", "git status -sb", "git add file.go", "git add ."],
+    not_match = ["git commit", "git push", "git diff", "git log"],
+)
+
+prefix_rule(
+    pattern = ["git", "branch", ["--list", "--show-current"]],
+    decision = "allow",
+    match = ["git branch --list", "git branch --show-current"],
+    not_match = ["git branch -D x", "git branch newname", "git branch -v -D x"],
+)
+
+prefix_rule(
+    pattern = ["git", "worktree", "list"],
+    decision = "allow",
+    match = ["git worktree list", "git worktree list --porcelain"],
+    not_match = ["git worktree add ../x"],
+)
+
+prefix_rule(
+    pattern = ["ls"],
+    decision = "allow",
+    match = ["ls -la", "ls"],
+    not_match = ["cat f", "lsof"],
+)
+
+prefix_rule(
+    pattern = ["gh", "pr", ["view", "list", "diff", "checks"]],
+    decision = "allow",
+    match = ["gh pr view 1", "gh pr list", "gh pr diff 1", "gh pr checks 1"],
+    not_match = ["gh pr create"],
+)
+
+prefix_rule(
+    pattern = ["gh", "issue", "view"],
+    decision = "allow",
+    match = ["gh issue view 1"],
+    not_match = ["gh issue create"],
+)

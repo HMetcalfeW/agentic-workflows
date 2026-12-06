@@ -4,3 +4,5 @@ evals/results/
 .gocache/
 .DS_Store
 *.bak-*
+__pycache__/
+*.pyc
