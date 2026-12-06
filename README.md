@@ -1,2 +1,78 @@
-# agent-workflows
-Agentic workflows in a singular place
+# agentic-workflows
+
+Two Claude Code skills, `/implement` and `/review`, plus the playbook every agent in a run reads. The
+repo also holds the machine setup for running them: tools, a permission policy, global rules and
+shell helpers.
+
+## Quick start
+
+```bash
+git clone git@github.com:HMetcalfeW/agentic-workflows.git
+cd agentic-workflows
+./bootstrap.sh
+scripts/doctor.sh
+```
+
+`bootstrap.sh` works on macOS and Linux. It installs the tools in the Brewfile, installs Claude Code
+if it is missing, links the skills and agents into `~/.claude`, merges the permission policy into
+your settings and adds a short marker block (the source line, plus a guarded brew shellenv line if
+needed) to your shell rc. Run it again at any time; with nothing to change
+it touches nothing. Then, in any repo:
+
+```
+/review
+/review 18
+/implement "add a --quiet flag"
+```
+
+## What is in the repo
+
+| Path | What it is |
+|---|---|
+| `skills/playbook/` | Standards, role tiers, the brief shape, verification and handoff formats. Orchestrators load it and agents preload it. |
+| `skills/implement/` | Idea or plan to staged, tested, reviewed code and a handoff with the commit commands. Never commits. |
+| `skills/review/` | Diff, PR, branch or tree to a verified outline in `docs/code-review.md`. Never fixes. |
+| `agents/` | `scout` and `checker` (Haiku), `builder` and `verifier` (Sonnet), `reviewer` (Opus), `architect` (Fable). |
+| `evals/` | Behavioural tests for both skills, run with `claude plugin eval`. |
+| `Brewfile`, `bootstrap.sh` | The tools and the script that installs everything. |
+| `claude/` | `settings.json` (permissions, plugins), `CLAUDE.md` (global rules), `retired-permissions.json` (rules to remove on upgrade). |
+| `shell/agentic.sh` | `wt <branch>` gives each agent its own git worktree. Also `wtl`, `wtrm`, `ccp`. |
+| `scripts/doctor.sh` | Pass/fail check of the setup. |
+| `docs/` | Setup, permissions and eval notes, plus the research and design behind the model tiers. |
+
+Tier policy: Opus and Fable for design, research and review; Sonnet for implementation; Haiku for
+narrow, checkable work.
+
+## Full setup or plugin only
+
+Pick one per machine. `bootstrap.sh` symlinks the skills and agents into `~/.claude`. If you also
+load the repo as a plugin on the same machine, every skill registers twice.
+
+Run `bootstrap.sh` on your own machines. It gives you the permission policy, the global rules and the
+shell helpers along with the skills.
+
+Use the plugin on a machine where you do not want any of that:
+
+```bash
+cd agentic-workflows
+claude --plugin-dir "$PWD"
+```
+
+That loads the skills and agents for one session. To keep them, copy them into your user config
+instead:
+
+```bash
+mkdir -p ~/.claude/skills ~/.claude/agents
+cp -R skills/playbook skills/implement skills/review ~/.claude/skills/
+cp agents/*.md ~/.claude/agents/
+```
+
+Agent names differ by install. Loose files give `verifier`; the plugin gives
+`agentic-workflows:verifier`. The playbook tells the orchestrator to try the namespaced name first.
+
+## More
+
+- [docs/setup.md](docs/setup.md): what bootstrap does and refuses to do, flags, backups, what
+  doctor checks, CI.
+- [docs/permissions.md](docs/permissions.md): the permission policy and where it falls short.
+- [docs/evals.md](docs/evals.md): running the evals, results, and what the first runs showed.

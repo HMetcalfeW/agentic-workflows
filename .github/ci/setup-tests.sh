@@ -1,0 +1,882 @@
+#!/usr/bin/env bash
+# Behaviour tests for bootstrap.sh and doctor.sh. Each case gets its own throwaway
+# HOME and a stub `claude` on PATH, so nothing real is touched and the remote
+# installer never runs.
+#   bash .github/ci/setup-tests.sh <case>...    (or: all)
+#   cases: fresh-bash fresh-zsh bin-bash migration rc-wiring doctor-links user-rules
+#          legacy-backups repo-guards invalid-settings head-migration nonexistent-dotdot
+#          repo-spellings hardlinks rc-safety permission-shapes brew-bundle negative
+#          shell-source
+# Runs on BSD and GNU userland (macOS and Ubuntu runners).
+set -euo pipefail
+
+# canonical path, as bootstrap.sh computes it, so SRC_LINE matches any spelling of the checkout
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && { /bin/pwd -P 2>/dev/null || pwd -P; })"
+SRC_LINE="source \"$REPO/shell/agentic.sh\""
+SB="" OUT="" RC=0
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  if [ -n "$OUT" ] && [ -f "$OUT" ]; then sed 's/^/  | /' "$OUT" >&2; fi
+  exit 1
+}
+
+# run <cmd...>: capture combined output in $OUT and the exit status in $RC.
+run() { RC=0; "$@" >"$OUT" 2>&1 || RC=$?; }
+
+expect_rc() { # expect_rc <code> <what>
+  [ "$RC" -eq "$1" ] || fail "$2: expected exit $1, got $RC"
+}
+
+expect_out() { # expect_out <fixed-string> <what>
+  grep -qF -- "$1" "$OUT" || fail "$2: output does not contain: $1"
+}
+
+# fail the case if anything ran a brew by name (see the tripwire), then remove the sandbox
+on_exit() {
+  local status=$?
+  if [ -e "$SB/brew-ran" ]; then
+    printf 'FAIL: a brew was executed by the suite: %s\n' "$(cat "$SB/brew-ran")" >&2
+    status=1
+  fi
+  case "${SB##*/}" in agentic-ci.??????) rm -rf "$SB" ;; esac
+  exit "$status"
+}
+
+# new_sandbox: fresh HOME and stub claude. Each case runs in a subshell, so none of this leaks.
+new_sandbox() {
+  # macOS TMPDIR ends in a slash, and a "//" would make our link targets differ from doctor's
+  SB=$(mktemp -d "$(t=${TMPDIR:-/tmp}; printf '%s' "${t%/}")/agentic-ci.XXXXXX")
+  trap on_exit EXIT
+  SB=$(cd -P "$SB" && { /bin/pwd -P 2>/dev/null || pwd -P; })
+  mkdir -p "$SB/home" "$SB/bin" "$SB/trip" "$SB/stub"
+  OUT="$SB/out"
+  cat > "$SB/bin/claude" <<'STUB'
+#!/bin/sh
+case "$1 $2" in
+  "--version "*) echo "2.1.300 (Claude Code)" ;;
+  "plugin list") echo "no plugins" ;;
+esac
+STUB
+  chmod +x "$SB/bin/claude"
+  # tripwire: a brew run by name from PATH fails the case. AGENTIC_BREW_PATHS is empty by
+  # default, so the host's Homebrew is never used; the brew cases point it at a stub
+  cat > "$SB/trip/brew" <<STUB
+#!/bin/sh
+echo "brew \$*" >> "$SB/brew-ran"
+exit 0
+STUB
+  chmod +x "$SB/trip/brew"
+  export HOME="$SB/home" PATH="$SB/bin:$SB/trip:$PATH" AGENTIC_BREW_PATHS=
+  unset CLAUDE_DIR AGENTIC_OS
+  cd "$REPO"
+  printf 'bash first on PATH: %s (%s)\n' "$(command -v bash)" "$(bash --version | head -1)"
+  if [ -n "${BASH_UNDER_TEST:-}" ]; then
+    printf 'bash under test: %s (%s)\n' "$BASH_UNDER_TEST" "$("$BASH_UNDER_TEST" --version | head -1)"
+  fi
+}
+
+# snapshot <dir>: every entry, the sha of every regular file, every link target.
+snapshot() {
+  find "$1" | sort
+  find "$1" -type f -exec shasum {} + | sort -k2
+  find "$1" -type l -exec sh -c 'for l; do printf "%s -> %s\n" "$l" "$(readlink "$l")"; done' sh {} + | sort
+}
+
+# touch a marker, then wait out one-second mtime resolution so later writes are newer
+mark() { touch "$SB/marker"; sleep 1; }
+assert_untouched_since_mark() { # assert_untouched_since_mark <dir> <what>
+  local newer
+  newer=$(find "$1" \( -type f -o -type l \) -newer "$SB/marker")
+  [ -z "$newer" ] || fail "$2: files modified or created after the marker:
+$newer"
+}
+
+rc_for() { # rc_for <bash|zsh>: the rc file bootstrap.sh picks on this OS
+  case "$1" in
+    zsh) printf '%s\n' "$HOME/.zshrc" ;;
+    bash)
+      if [ "$(uname -s)" = Darwin ]; then printf '%s\n' "$HOME/.bash_profile"; else printf '%s\n' "$HOME/.bashrc"; fi
+      ;;
+  esac
+}
+
+assert_link() { # assert_link <link> <expected-target>
+  local t
+  [ -L "$1" ] || fail "$1 is not a symlink"
+  t=$(readlink "$1")
+  case "$t" in "$REPO"/*) ;; *) fail "$1 points outside the checkout: $t" ;; esac
+  [ "$t" = "$2" ] || fail "$1 points to $t, expected $2"
+  [ -e "$1" ] || fail "$1 is a broken link"
+}
+
+assert_installed() { # assert_installed <rc-file>
+  local c s a n
+  jq -e . "$HOME/.claude/settings.json" >/dev/null || fail "settings.json missing or invalid"
+  [ -f "$1" ] || fail "rc file $1 was not created"
+  [ "$(grep -cF -- "$SRC_LINE" "$1")" -eq 1 ] || fail "$1 does not contain the source line exactly once"
+  assert_link "$HOME/.claude/CLAUDE.md" "$REPO/claude/CLAUDE.md"
+  for s in "$REPO"/skills/*/; do n=$(basename "$s"); assert_link "$HOME/.claude/skills/$n" "$REPO/skills/$n"; done
+  for a in "$REPO"/agents/*.md; do n=$(basename "$a"); assert_link "$HOME/.claude/agents/$n" "$REPO/agents/$n"; done
+  c=$(find "$HOME/.claude/skills" "$HOME/.claude/agents" -type l | wc -l | tr -d ' ')
+  [ "$c" -ge 2 ] || fail "expected skill and agent links, found $c"
+}
+
+# bootstrap_at / doctor_at <repo-root> [args]: run a checkout's scripts, under
+# BASH_UNDER_TEST if set, else the bash that `env bash` finds
+bootstrap_args_at() { # bootstrap_args_at <repo-root> <bootstrap args...>
+  local root=$1
+  shift
+  if [ -n "${BASH_UNDER_TEST:-}" ]; then run "$BASH_UNDER_TEST" "$root/bootstrap.sh" "$@"; else run "$root/bootstrap.sh" "$@"; fi
+}
+bootstrap_at() { bootstrap_args_at "$1" --no-brew --skip-claude-install; }
+doctor_at() {
+  local root=$1
+  shift
+  if [ -n "${BASH_UNDER_TEST:-}" ]; then run "$BASH_UNDER_TEST" "$root/scripts/doctor.sh" "$@"; else run "$root/scripts/doctor.sh" "$@"; fi
+}
+bootstrap() { bootstrap_at "$REPO"; }
+doctor() { doctor_at "$REPO" "$@"; }
+
+# the second run must change nothing, and say so
+assert_rerun_is_noop() { # assert_rerun_is_noop [<repo-root to run bootstrap from>]
+  snapshot "$HOME" > "$SB/snap1"
+  mark
+  bootstrap_at "${1:-$REPO}"
+  expect_rc 0 "second bootstrap run"
+  expect_out "settings already up to date" "second bootstrap run"
+  if grep -E '^==> (linked|updated|backed up|merged|removed)' "$OUT" >/dev/null; then
+    fail "second bootstrap run reported changes"
+  fi
+  snapshot "$HOME" > "$SB/snap2"
+  diff -u "$SB/snap1" "$SB/snap2" || fail "second bootstrap run changed the tree"
+  assert_untouched_since_mark "$HOME" "second bootstrap run"
+}
+
+case_fresh() { # case_fresh <bash|zsh>
+  new_sandbox
+  if [ "$1" = bash ]; then SHELL=/bin/bash; else SHELL=$(command -v zsh) || fail "zsh is not installed"; fi
+  export SHELL
+  bootstrap
+  expect_rc 0 "first bootstrap run"
+  assert_installed "$(rc_for "$1")"
+  assert_rerun_is_noop
+  doctor --skip-tools
+  expect_rc 0 "doctor --skip-tools"
+}
+
+case_migration() {
+  local hooks='{"PostToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"echo user-hook"}]}]}'
+  new_sandbox
+  export SHELL=/bin/bash
+  mkdir -p "$HOME/.claude"
+  jq -n --slurpfile ret claude/retired-permissions.json --argjson hooks "$hooks" '{
+    theme: "solarized", hooks: $hooks,
+    permissions: {allow: ($ret[0].allow + ["Bash(custom thing)"]), ask: $ret[0].ask, deny: $ret[0].deny}
+  }' > "$HOME/.claude/settings.json"
+  [ "$(jq '.permissions.allow | length' "$HOME/.claude/settings.json")" -gt 1 ] || fail "seed has no retired rules"
+  bootstrap
+  expect_rc 0 "migration bootstrap run"
+  assert_no_retired_rules "$HOME/.claude/settings.json"
+  jq -e '.permissions.allow | any(. == "Bash(custom thing)")' "$HOME/.claude/settings.json" >/dev/null \
+    || fail "custom allow rule was lost"
+  jq -e --argjson hooks "$hooks" '.hooks == $hooks and .theme == "solarized"' "$HOME/.claude/settings.json" >/dev/null \
+    || fail "user hook or theme was lost"
+  jq -e --slurpfile repo claude/settings.json '($repo[0].permissions.allow - .permissions.allow) == []' \
+    "$HOME/.claude/settings.json" >/dev/null || fail "repo allow rules are missing after the merge"
+  [ -n "$(find "$HOME/.claude/agentic-backups" -name 'settings.json*' 2>/dev/null)" ] || fail "no settings.json backup was kept"
+  assert_installed "$(rc_for bash)"
+  doctor --skip-tools
+  expect_rc 0 "doctor --skip-tools after migration"
+  assert_rerun_is_noop
+}
+
+case_negative() {
+  local t p copy
+  new_sandbox
+  export SHELL=/bin/bash
+
+  run ./bootstrap.sh --bogus
+  expect_rc 2 "bootstrap --bogus"
+  doctor --bogus
+  expect_rc 2 "doctor --bogus"
+
+  # jq hidden: a PATH holding only the basics, no jq. Nothing may be written.
+  mkdir -p "$SB/nojq"
+  for t in bash env date dirname basename uname cat grep mktemp rm mv cp ln readlink find sort sed mkdir touch head tr wc; do
+    if p=$(command -v "$t"); then ln -s "$p" "$SB/nojq/$t"; fi
+  done
+  if (PATH="$SB/nojq" command -v jq >/dev/null 2>&1); then fail "test setup: jq is still reachable"; fi
+  run env PATH="$SB/nojq" "$(command -v bash)" ./bootstrap.sh --no-brew --skip-claude-install
+  expect_rc 1 "bootstrap without jq"
+  expect_out "jq is required" "bootstrap without jq"
+  [ -z "$(find "$HOME" -mindepth 1)" ] || fail "bootstrap without jq wrote into HOME: $(find "$HOME" -mindepth 1)"
+
+  # ~/.claude/skills symlinked into a copy of the checkout: refuse and leave the copy alone.
+  make_copy
+  copy=$COPY
+  mkdir -p "$HOME/.claude"
+  ln -s "$copy/skills" "$HOME/.claude/skills"
+  snapshot "$copy" > "$SB/copy1"
+  mark
+  run "$copy/bootstrap.sh" --no-brew --skip-claude-install
+  [ "$RC" -ne 0 ] || fail "bootstrap through a symlink into the repo exited 0"
+  expect_out "inside the repo" "bootstrap through a symlink into the repo"
+  snapshot "$copy" > "$SB/copy2"
+  diff -u "$SB/copy1" "$SB/copy2" || fail "the checkout copy was modified"
+  assert_untouched_since_mark "$copy" "checkout copy"
+  rm "$HOME/.claude/skills"
+
+  # doctor must FAIL when a link is repointed.
+  bootstrap
+  expect_rc 0 "bootstrap for the doctor check"
+  doctor --skip-tools
+  expect_rc 0 "doctor before repointing"
+  ln -sfn /nonexistent "$HOME/.claude/skills/review"
+  doctor --skip-tools
+  expect_rc 1 "doctor with a repointed link"
+  expect_out "skill review points to /nonexistent" "doctor with a repointed link"
+}
+
+# ---- helpers ----
+
+# reset_home: empty the sandbox HOME, and only that
+reset_home() {
+  case "$HOME" in "$SB"/*) ;; *) fail "refusing to reset a HOME outside the sandbox: $HOME" ;; esac
+  find "$HOME" -mindepth 1 -delete
+  mkdir -p "$HOME"
+}
+
+# make_copy: a copy of the checkout's runnable parts at $SB/copy.
+make_copy() {
+  COPY="$SB/copy"
+  mkdir -p "$COPY"
+  cp -R "$REPO/bootstrap.sh" "$REPO/claude" "$REPO/skills" "$REPO/agents" "$REPO/shell" "$REPO/scripts" "$COPY/"
+}
+
+count_in() { # count_in <file> <fixed-string>: number of matching lines
+  local n
+  n=$(grep -cF -- "$2" "$1" || true)
+  printf '%s\n' "$n"
+}
+
+assert_block_once() { # assert_block_once <rc>: one marker, one source line, none pointing elsewhere
+  [ "$(count_in "$1" "# agentic-workflows")" -eq 1 ] || fail "$1: expected exactly one '# agentic-workflows' marker"
+  [ "$(count_in "$1" "$SRC_LINE")" -eq 1 ] || fail "$1: expected exactly one source line"
+  [ "$(count_in "$1" "/shell/agentic.sh")" -eq 1 ] || fail "$1: found another agentic.sh source line"
+}
+
+edit_settings() { # edit_settings <jq args...>: rewrite $HOME/.claude/settings.json in place
+  local f="$HOME/.claude/settings.json"
+  jq "$@" "$f" > "$SB/edit.json" && mv "$SB/edit.json" "$f"
+}
+
+# the copy must match the snapshot taken before the run
+assert_copy_unchanged() {
+  snapshot "$COPY" > "$SB/copy2"
+  diff -u "$SB/copy1" "$SB/copy2" || fail "$1: the checkout copy was modified"
+  assert_untouched_since_mark "$COPY" "$1"
+}
+snapshot_copy() { snapshot "$COPY" > "$SB/copy1"; mark; }
+
+# write_stub_brew <dir>: a brew that logs its arguments to $SB/brew.args and prints a shellenv line
+write_stub_brew() {
+  cat > "$1/brew" <<STUB
+#!/bin/sh
+printf '%s\n' "\$*" >> "$SB/brew.args"
+if [ "\$1" = shellenv ]; then echo 'export X=1'; fi
+exit 0
+STUB
+  chmod +x "$1/brew"
+}
+
+# assert_no_retired_rules <settings>: no retired rule (and not shipped again) is left in allow, ask or deny
+assert_no_retired_rules() {
+  jq -e --slurpfile ret claude/retired-permissions.json --slurpfile repo claude/settings.json '
+    . as $s
+    | [("allow", "ask", "deny") as $k
+       | ((($ret[0][$k] // []) - ($repo[0].permissions[$k] // [])) | .[])
+       | select(. as $r | ($s.permissions[$k] // []) | any(. == $r))]
+    | length == 0' "$1" >/dev/null || fail "retired rules are still in $1"
+}
+
+# ---- shell rc: which file is wired, and how ----
+
+case_rc_wiring() {
+  local rc out
+  new_sandbox
+  export SHELL=/bin/bash
+
+  echo "-- macOS bash with only ~/.profile: line goes there, no .bash_profile appears"
+  reset_home
+  export AGENTIC_OS=Darwin
+  printf 'export FROM_PROFILE=yes\n' > "$HOME/.profile"
+  bootstrap
+  expect_rc 0 "bootstrap with only .profile"
+  [ ! -e "$HOME/.bash_profile" ] || fail "bootstrap created .bash_profile and would shadow .profile"
+  [ ! -e "$HOME/.bash_login" ] || fail "bootstrap created .bash_login"
+  assert_block_once "$HOME/.profile"
+  [ "$(count_in "$HOME/.profile" "export FROM_PROFILE=yes")" -eq 1 ] || fail ".profile lost its own line"
+  [ "$(count_in "$HOME/.profile" "shellenv")" -eq 0 ] || fail "a brew line was written although AGENTIC_BREW_PATHS is empty"
+  out="$SB/login.out"
+  # shellcheck disable=SC2016  # $FROM_PROFILE is for the inner login shell to expand
+  env -i HOME="$HOME" PATH="$PATH" SHELL=/bin/bash bash -lc 'echo "FP=$FROM_PROFILE"; type -t wt' > "$out" 2>&1 || true
+  grep -qx 'FP=yes' "$out" || fail "bash -l no longer sees the export from .profile:
+$(cat "$out")"
+  grep -qx 'function' "$out" || fail "bash -l did not load shell/agentic.sh from .profile:
+$(cat "$out")"
+  assert_rerun_is_noop
+
+  echo "-- macOS bash with only ~/.bash_login"
+  reset_home
+  printf 'export FROM_LOGIN=yes\n' > "$HOME/.bash_login"
+  bootstrap
+  expect_rc 0 "bootstrap with only .bash_login"
+  [ ! -e "$HOME/.bash_profile" ] || fail "bootstrap created .bash_profile and would shadow .bash_login"
+  [ ! -e "$HOME/.profile" ] || fail "bootstrap created .profile"
+  assert_block_once "$HOME/.bash_login"
+  assert_rerun_is_noop
+
+  echo "-- macOS bash with no rc at all: .bash_profile"
+  reset_home
+  bootstrap
+  expect_rc 0 "bootstrap with no rc files"
+  assert_block_once "$HOME/.bash_profile"
+  [ ! -e "$HOME/.bashrc" ] || fail "bootstrap created .bashrc on macOS"
+
+  echo "-- Linux bash: .bashrc"
+  reset_home
+  export AGENTIC_OS=Linux
+  bootstrap
+  expect_rc 0 "bootstrap as Linux bash"
+  assert_block_once "$HOME/.bashrc"
+  [ ! -e "$HOME/.bash_profile" ] || fail "bootstrap created .bash_profile on Linux"
+
+  echo "-- moved clone: marker block pointing at /old/place is replaced in place"
+  reset_home
+  rc="$HOME/.bashrc"
+  printf 'export KEEP_ME=1\n\n# agentic-workflows\nsource "/old/place/shell/agentic.sh"\n\nalias keep=true\n' > "$rc"
+  chmod 640 "$rc"
+  bootstrap
+  expect_rc 0 "bootstrap over a moved clone"
+  assert_block_once "$rc"
+  [ "$(count_in "$rc" "/old/place")" -eq 0 ] || fail "the stale /old/place line is still in $rc"
+  [ "$(count_in "$rc" "export KEEP_ME=1")" -eq 1 ] || fail "bootstrap dropped an unrelated rc line"
+  [ "$(count_in "$rc" "alias keep=true")" -eq 1 ] || fail "bootstrap dropped an unrelated rc line"
+  [ -n "$(find "$rc" -maxdepth 0 -perm 640)" ] || fail "rc mode changed from 640"
+  [ -n "$(find "$HOME/.claude/agentic-backups" -path '*shell*' -name '.bashrc*' 2>/dev/null)" ] || fail "the old rc was not backed up"
+  assert_rerun_is_noop
+
+  echo "-- AGENTIC_BREW_PATHS names a stub brew: guarded shellenv line written once, inside the marker block"
+  reset_home
+  write_stub_brew "$SB/stub"
+  export AGENTIC_BREW_PATHS="$SB/missing/brew:$SB/stub/brew"
+  bootstrap
+  expect_rc 0 "bootstrap with a stub brew"
+  rc="$HOME/.bashrc"
+  assert_block_once "$rc"
+  [ "$(count_in "$rc" "shellenv")" -eq 1 ] || fail "expected exactly one brew shellenv line in $rc"
+  [ "$(count_in "$rc" "$SB/stub/brew")" -ge 1 ] || fail "the brew line does not use the stub from AGENTIC_BREW_PATHS"
+  [ "$(sed -n '/^# agentic-workflows$/{n;p;}' "$rc" | grep -cF shellenv)" -eq 1 ] || fail "the brew line is not directly under the marker"
+  [ "$(sed -n '/^# agentic-workflows$/{n;n;p;}' "$rc")" = "$SRC_LINE" ] || fail "the source line does not follow the brew line"
+  # shellcheck disable=SC2016  # $1 and $X are for the inner shell
+  [ "$(bash --noprofile --norc -c '. "$1" >/dev/null 2>&1; echo "$X"' _ "$rc")" = 1 ] || fail "sourcing the rc did not apply the stub shellenv"
+  assert_rerun_is_noop
+
+  echo "-- AGENTIC_BREW_PATHS empty: no shellenv line, even with a brew on PATH"
+  reset_home
+  export AGENTIC_BREW_PATHS=
+  bootstrap
+  expect_rc 0 "bootstrap without brew"
+  assert_block_once "$rc"
+  [ "$(count_in "$rc" "shellenv")" -eq 0 ] || fail "a brew line was written although AGENTIC_BREW_PATHS is empty"
+  assert_rerun_is_noop
+}
+
+# ---- doctor and the three ways a link can be wrong ----
+
+case_doctor_links() {
+  new_sandbox
+  export SHELL=/bin/bash
+  make_copy
+  bootstrap_at "$COPY"
+  expect_rc 0 "bootstrap from the copy"
+  doctor_at "$COPY" --skip-tools
+  expect_rc 0 "doctor baseline"
+
+  echo "-- repointed link"
+  ln -sfn /nonexistent "$HOME/.claude/skills/review"
+  doctor_at "$COPY" --skip-tools
+  expect_rc 1 "doctor with a repointed link"
+  expect_out "skill review points to /nonexistent" "doctor with a repointed link"
+  ln -sfn "$COPY/skills/review" "$HOME/.claude/skills/review"
+  doctor_at "$COPY" --skip-tools
+  expect_rc 0 "doctor after restoring the link"
+
+  echo "-- regular file where a link belongs"
+  rm "$HOME/.claude/agents/builder.md"
+  echo "not a link" > "$HOME/.claude/agents/builder.md"
+  doctor_at "$COPY" --skip-tools
+  expect_rc 1 "doctor with a regular file in place of a link"
+  expect_out "agent builder not linked" "doctor with a regular file in place of a link"
+  rm "$HOME/.claude/agents/builder.md"
+  ln -s "$COPY/agents/builder.md" "$HOME/.claude/agents/builder.md"
+  doctor_at "$COPY" --skip-tools
+  expect_rc 0 "doctor after restoring the file"
+
+  echo "-- link text is right but the target is gone"
+  rm "$COPY/agents/scout.md"
+  ln -s /nonexistent "$COPY/agents/scout.md"
+  doctor_at "$COPY" --skip-tools
+  expect_rc 1 "doctor with a dangling target"
+  expect_out "agent scout is a broken link" "doctor with a dangling target"
+}
+
+# ---- user-owned raw-prefix rules versus retired rules ----
+
+case_user_rules() {
+  local retired
+  new_sandbox
+  export SHELL=/bin/bash
+  retired=$(jq -r --slurpfile repo claude/settings.json '(.allow - ($repo[0].permissions.allow // []))[0] // empty' claude/retired-permissions.json)
+  [ -n "$retired" ] || fail "test setup: no retired allow rule to seed"
+  bootstrap
+  expect_rc 0 "bootstrap"
+
+  edit_settings '.permissions.allow += ["Bash(npm run test:*)", "Read(~/work/**)", "WebFetch(domain:x*)"]'
+  doctor --skip-tools
+  expect_rc 0 "doctor with user-owned raw-prefix rules"
+  expect_out "user rule Bash(npm run test:*) is a raw-prefix glob" "doctor with user-owned raw-prefix rules"
+  # only Bash( globs are suspicious; other tools use * and ** normally
+  if grep -F 'user rule Read(' "$OUT" >/dev/null; then fail "doctor warned about Read(~/work/**)"; fi
+  if grep -F 'user rule WebFetch(' "$OUT" >/dev/null; then fail "doctor warned about WebFetch(domain:x*)"; fi
+  if grep -F FAIL "$OUT" >/dev/null; then fail "doctor FAILed on user-owned rules"; fi
+  bootstrap
+  expect_rc 0 "bootstrap over user-owned rules"
+  jq -e '.permissions.allow | (any(. == "Bash(npm run test:*)")) and (any(. == "Read(~/work/**)")) and (any(. == "WebFetch(domain:x*)"))' \
+    "$HOME/.claude/settings.json" >/dev/null || fail "bootstrap removed a user-owned rule"
+
+  # shellcheck disable=SC2016  # $r is a jq variable
+  edit_settings --arg r "$retired" '.permissions.allow += [$r]'
+  doctor --skip-tools
+  expect_rc 1 "doctor with a retired rule"
+  expect_out "retired rule $retired still present; run ./bootstrap.sh" "doctor with a retired rule"
+  bootstrap
+  expect_rc 0 "bootstrap over a retired rule"
+  jq -e --arg r "$retired" '.permissions.allow | any(. == $r) | not' "$HOME/.claude/settings.json" >/dev/null \
+    || fail "bootstrap left the retired rule in place"
+  jq -e '.permissions.allow | (any(. == "Bash(npm run test:*)")) and (any(. == "Read(~/work/**)"))' \
+    "$HOME/.claude/settings.json" >/dev/null || fail "bootstrap removed a user-owned rule while migrating"
+  doctor --skip-tools
+  expect_rc 0 "doctor after migrating"
+}
+
+# ---- *.bak-* leftovers in skills/ and agents/ ----
+
+case_legacy_backups() {
+  new_sandbox
+  export SHELL=/bin/bash
+  bootstrap
+  expect_rc 0 "bootstrap"
+  mkdir "$HOME/.claude/skills/old.bak-1"
+  echo old > "$HOME/.claude/agents/scout.bak-2.md"
+  doctor --skip-tools
+  expect_rc 0 "doctor with leftovers (warn only)"
+  expect_out "leftover backup $HOME/.claude/skills/old.bak-1" "doctor with leftovers"
+  expect_out "leftover backup $HOME/.claude/agents/scout.bak-2.md" "doctor with leftovers"
+  bootstrap
+  expect_rc 0 "bootstrap over leftovers"
+  [ ! -e "$HOME/.claude/skills/old.bak-1" ] || fail "skills/old.bak-1 is still where Claude loads it"
+  [ ! -e "$HOME/.claude/agents/scout.bak-2.md" ] || fail "agents/scout.bak-2.md is still where Claude loads it"
+  [ -d "$(find "$HOME/.claude/agentic-backups" -type d -path '*/legacy/skills' | head -1)/old.bak-1" ] || fail "old.bak-1 was not parked under agentic-backups/<stamp>/legacy"
+  [ -n "$(find "$HOME/.claude/agentic-backups" -path '*/legacy/agents/scout.bak-2.md')" ] || fail "scout.bak-2.md was not parked under agentic-backups/<stamp>/legacy"
+  doctor --skip-tools
+  expect_rc 0 "doctor after parking"
+  if grep -F 'leftover backup' "$OUT" >/dev/null; then fail "doctor still warns about leftovers"; fi
+  assert_rerun_is_noop
+}
+
+# ---- bootstrap must not write through the repo ----
+
+case_repo_guards() {
+  new_sandbox
+  export SHELL=/bin/bash
+  make_copy
+  mkdir -p "$HOME/.claude"
+
+  echo "-- ~/.claude/skills reaches the copy under a different spelling of its path"
+  spell_alt
+  ln -s "$ALT/skills" "$HOME/.claude/skills"
+  snapshot_copy
+  bootstrap_at "$COPY"
+  [ "$RC" -ne 0 ] || fail "bootstrap through $ALT/skills exited 0"
+  expect_out "inside the repo" "bootstrap through $ALT/skills"
+  assert_copy_unchanged "case or symlink spelling of the repo"
+  rm "$HOME/.claude/skills"
+
+  echo "-- settings.json is a symlink into the copy"
+  ln -s "$COPY/claude/settings.json" "$HOME/.claude/settings.json"
+  snapshot_copy
+  bootstrap_at "$COPY"
+  [ "$RC" -ne 0 ] || fail "bootstrap with settings.json linked into the repo exited 0"
+  expect_out "symlink into the repo" "settings.json linked into the repo"
+  assert_copy_unchanged "settings.json linked into the repo"
+  rm "$HOME/.claude/settings.json"
+
+  echo "-- CLAUDE.md is a symlink to another file in the copy"
+  ln -s "$COPY/shell/agentic.sh" "$HOME/.claude/CLAUDE.md"
+  snapshot_copy
+  bootstrap_at "$COPY"
+  [ "$RC" -ne 0 ] || fail "bootstrap with CLAUDE.md linked into the repo exited 0"
+  expect_out "symlink into the repo" "CLAUDE.md linked into the repo"
+  assert_copy_unchanged "CLAUDE.md linked into the repo"
+  rm "$HOME/.claude/CLAUDE.md"
+
+  echo "-- ~/.claude/skills and ~/.claude/agents are dangling symlinks into the copy"
+  ln -s "$COPY/no-such-dir" "$HOME/.claude/skills"
+  ln -s "$COPY/skills/../no-such-dir" "$HOME/.claude/agents"
+  assert_refused_untouched "dangling skills and agents links"
+  rm "$HOME/.claude/skills" "$HOME/.claude/agents"
+
+  echo "-- ~/.claude itself is a dangling symlink into the copy"
+  rm -rf "$HOME/.claude"
+  ln -s "$COPY/no-such-dir" "$HOME/.claude"
+  assert_refused_untouched "dangling ~/.claude link"
+}
+
+# assert_refused_untouched <what>: bootstrap from the copy must exit 1 and leave
+# both HOME and the copy exactly as they were
+assert_refused_untouched() {
+  snapshot_copy
+  snapshot "$HOME" > "$SB/home1"
+  bootstrap_at "$COPY"
+  expect_rc 1 "bootstrap with $1"
+  expect_out "inside the repo" "bootstrap with $1"
+  assert_copy_unchanged "$1"
+  snapshot "$HOME" > "$SB/home2"
+  diff -u "$SB/home1" "$SB/home2" || fail "bootstrap changed HOME with $1"
+}
+
+# ---- an unusable settings.json stops bootstrap before it changes anything ----
+
+case_invalid_settings() {
+  local bad
+  new_sandbox
+  export SHELL=/bin/bash
+  for bad in '{"a":1,}' '[]'; do
+    reset_home
+    mkdir -p "$HOME/.claude"
+    printf '%s\n' "$bad" > "$HOME/.claude/settings.json"
+    snapshot "$HOME" > "$SB/home1"
+    bootstrap
+    expect_rc 1 "bootstrap with settings.json $bad"
+    expect_out "not a valid JSON object" "bootstrap with settings.json $bad"
+    snapshot "$HOME" > "$SB/home2"
+    diff -u "$SB/home1" "$SB/home2" || fail "bootstrap changed HOME although settings.json is $bad"
+  done
+}
+
+# ---- a settings.json made of the old retired lists ----
+
+case_head_migration() {
+  local custom='Bash(custom thing)' r deny
+  new_sandbox
+  export SHELL=/bin/bash
+  deny=$(jq -r --slurpfile repo claude/settings.json '(.deny - ($repo[0].permissions.deny // []))[0] // empty' claude/retired-permissions.json)
+  [ -n "$deny" ] || fail "test setup: no retired deny rule to seed"
+  mkdir -p "$HOME/.claude"
+  jq -n --slurpfile ret claude/retired-permissions.json --arg c "$custom" '{
+    permissions: {allow: ($ret[0].allow + [$c]), ask: $ret[0].ask, deny: $ret[0].deny}
+  }' > "$HOME/.claude/settings.json"
+  bootstrap
+  expect_rc 0 "bootstrap over a HEAD-era settings.json"
+  expect_out "removed $(jq '[.allow, .ask, .deny | length] | add' claude/retired-permissions.json) retired permission rules" \
+    "bootstrap over a HEAD-era settings.json"
+  assert_no_retired_rules "$HOME/.claude/settings.json"
+  for r in 'Bash(rm -rf /*)' 'Bash(rm -rf ~*)'; do
+    jq -e --arg r "$r" '.permissions.deny | any(. == $r) | not' "$HOME/.claude/settings.json" >/dev/null \
+      || fail "retired deny rule $r is still present"
+  done
+  jq -e --arg c "$custom" '.permissions.allow | any(. == $c)' "$HOME/.claude/settings.json" >/dev/null \
+    || fail "custom rule was lost"
+  jq -e '.permissions.deny | length > 0' "$HOME/.claude/settings.json" >/dev/null || fail "the deny list ended up empty"
+  doctor --skip-tools
+  expect_rc 0 "doctor after migrating a HEAD-era file"
+  assert_rerun_is_noop
+
+  echo "-- a retired deny rule seeded alone: doctor FAILs"
+  # shellcheck disable=SC2016  # $r is a jq variable
+  edit_settings --arg r "$deny" '.permissions.deny += [$r]'
+  doctor --skip-tools
+  expect_rc 1 "doctor with a retired deny rule"
+  expect_out "retired rule $deny still present; run ./bootstrap.sh" "doctor with a retired deny rule"
+
+  echo "-- retired ask rules (the shipped list has none, so extend a copy's retired file)"
+  reset_home
+  make_copy
+  jq '.ask += ["Bash(old ask thing)"]' "$COPY/claude/retired-permissions.json" > "$SB/ret.json"
+  mv "$SB/ret.json" "$COPY/claude/retired-permissions.json"
+  mkdir -p "$HOME/.claude"
+  printf '{"permissions":{"ask":["Bash(old ask thing)","Bash(my ask)"]}}\n' > "$HOME/.claude/settings.json"
+  bootstrap_at "$COPY"
+  expect_rc 0 "bootstrap over a retired ask rule"
+  expect_out "removed 1 retired permission rules" "bootstrap over a retired ask rule"
+  jq -e '.permissions.ask | (any(. == "Bash(old ask thing)") | not) and any(. == "Bash(my ask)")' \
+    "$HOME/.claude/settings.json" >/dev/null || fail "retired ask rule not dropped, or the user's ask rule lost"
+  doctor_at "$COPY" --skip-tools
+  expect_rc 0 "doctor after migrating the ask rule"
+  edit_settings '.permissions.ask += ["Bash(old ask thing)"]'
+  doctor_at "$COPY" --skip-tools
+  expect_rc 1 "doctor with a retired ask rule"
+  expect_out "retired rule Bash(old ask thing) still present" "doctor with a retired ask rule"
+}
+
+# ---- CLAUDE_DIR with ".." through a missing directory ----
+
+case_nonexistent_dotdot() {
+  new_sandbox
+  export SHELL=/bin/bash
+  make_copy
+  snapshot_copy
+  export CLAUDE_DIR="$COPY/nonexist/../x/claude"
+  bootstrap_at "$COPY"
+  [ "$RC" -ne 0 ] || fail "bootstrap with CLAUDE_DIR=$CLAUDE_DIR exited 0"
+  expect_out "refusing" "bootstrap with a .. path"
+  assert_copy_unchanged "CLAUDE_DIR with .. through a missing directory"
+  [ ! -e "$COPY/nonexist" ] || fail "bootstrap created $COPY/nonexist"
+  [ ! -e "$COPY/x" ] || fail "bootstrap created $COPY/x inside the repo"
+  [ -z "$(find "$HOME" -mindepth 1)" ] || fail "bootstrap wrote into HOME: $(find "$HOME" -mindepth 1)"
+
+  echo "-- the same, but written so the text never mentions the repo: \$HOME/nonexist/../../copy/x/claude"
+  export CLAUDE_DIR="$HOME/nonexist/../../copy/x/claude"
+  snapshot_copy
+  bootstrap_at "$COPY"
+  [ "$RC" -ne 0 ] || fail "bootstrap with CLAUDE_DIR=$CLAUDE_DIR exited 0"
+  assert_copy_unchanged "CLAUDE_DIR that reaches the repo through .."
+  [ ! -e "$COPY/x" ] || fail "bootstrap created $COPY/x inside the repo"
+  [ ! -e "$HOME/nonexist" ] || fail "bootstrap created $HOME/nonexist"
+}
+
+# ---- one checkout reached through two spellings of its path ----
+
+# spell_alt: set ALT to a second spelling of $COPY (a case variant where the filesystem
+# ignores case, otherwise a symlink)
+spell_alt() {
+  mkdir "$SB/CaseProbe"
+  if [ -d "$SB/caseprobe" ]; then
+    echo "   filesystem is case-insensitive: second spelling is a case variant"
+    ALT="$SB/COPY"
+  else
+    echo "   filesystem is case-sensitive: second spelling is a symlink"
+    ln -s "$COPY" "$SB/copy-alias"
+    ALT="$SB/copy-alias"
+  fi
+}
+
+case_repo_spellings() {
+  local first second l
+  new_sandbox
+  export SHELL=/bin/bash
+  make_copy
+  spell_alt
+  for first in "$COPY" "$ALT"; do
+    if [ "$first" = "$COPY" ]; then second=$ALT; else second=$COPY; fi
+    echo "-- bootstrap from $first, then from $second"
+    reset_home
+    bootstrap_at "$first"
+    expect_rc 0 "bootstrap from $first"
+    doctor_at "$first" --skip-tools
+    expect_rc 0 "doctor from $first"
+    assert_rerun_is_noop "$second"
+    doctor_at "$second" --skip-tools
+    expect_rc 0 "doctor from $second"
+  done
+
+  echo "-- every link written with the other spelling: doctor accepts them and bootstrap rewrites nothing"
+  ln -sfn "$ALT/claude/CLAUDE.md" "$HOME/.claude/CLAUDE.md"
+  for l in "$HOME"/.claude/skills/* "$HOME"/.claude/agents/*; do
+    ln -sfn "$ALT/${l#"$HOME"/.claude/}" "$l"
+  done
+  assert_link_text_contains "$HOME/.claude/skills/review" "$ALT"
+  doctor_at "$COPY" --skip-tools
+  expect_rc 0 "doctor with links spelled via $ALT"
+  assert_rerun_is_noop "$COPY"
+  assert_link_text_contains "$HOME/.claude/skills/review" "$ALT"
+}
+
+assert_link_text_contains() { # assert_link_text_contains <link> <prefix>
+  case "$(readlink "$1")" in "$2"/*) ;; *) fail "$1 no longer points via $2: $(readlink "$1")" ;; esac
+}
+
+# ---- hard links to repo files are refused, unrelated ones are not ----
+
+case_hardlinks() {
+  new_sandbox
+  export SHELL=/bin/bash
+  make_copy
+  mkdir -p "$HOME/.claude/agents"
+
+  echo "-- hard links to repo files are refused"
+  ln "$COPY/claude/settings.json" "$HOME/.claude/settings.json"
+  snapshot_copy
+  bootstrap_at "$COPY"
+  [ "$RC" -ne 0 ] || fail "bootstrap with settings.json hard-linked to the repo exited 0"
+  expect_out "hard link" "settings.json hard-linked to the repo"
+  assert_copy_unchanged "settings.json hard-linked to the repo"
+  rm "$HOME/.claude/settings.json"
+
+  ln "$COPY/claude/CLAUDE.md" "$HOME/.claude/CLAUDE.md"
+  snapshot_copy
+  bootstrap_at "$COPY"
+  [ "$RC" -ne 0 ] || fail "bootstrap with CLAUDE.md hard-linked to the repo exited 0"
+  expect_out "hard link" "CLAUDE.md hard-linked to the repo"
+  assert_copy_unchanged "CLAUDE.md hard-linked to the repo"
+  rm "$HOME/.claude/CLAUDE.md"
+
+  ln "$COPY/agents/scout.md" "$HOME/.claude/agents/scout.md"
+  snapshot_copy
+  bootstrap_at "$COPY"
+  [ "$RC" -ne 0 ] || fail "bootstrap with an agent hard-linked to the repo exited 0"
+  expect_out "hard link" "agent hard-linked to the repo"
+  assert_copy_unchanged "agent hard-linked to the repo"
+  rm "$HOME/.claude/agents/scout.md"
+
+  echo "-- hard links to unrelated files are accepted, even when a repo file has a second name"
+  ln "$COPY/shell/agentic.sh" "$SB/second-name-of-a-repo-file"
+  printf '{}\n' > "$SB/unrelated.json"
+  ln "$SB/unrelated.json" "$HOME/.claude/settings.json"
+  echo other > "$SB/unrelated.md"
+  ln "$SB/unrelated.md" "$HOME/.claude/agents/scout.md"
+  snapshot_copy
+  bootstrap_at "$COPY"
+  expect_rc 0 "bootstrap with hard links to unrelated files"
+  assert_copy_unchanged "hard links to unrelated files"
+}
+
+# ---- the rc is backed up before a rewrite; NUL bytes are left alone ----
+
+case_rc_safety() {
+  local rc b
+  new_sandbox
+  export SHELL=/bin/bash AGENTIC_OS=Linux
+  rc="$HOME/.bashrc"
+
+  echo "-- an existing rc is backed up byte-for-byte before the first rewrite"
+  printf 'export A=1\nalias x=y\n' > "$rc"
+  cp "$rc" "$SB/rc.orig"
+  bootstrap
+  expect_rc 0 "bootstrap over an existing rc"
+  assert_block_once "$rc"
+  [ "$(count_in "$rc" "export A=1")" -eq 1 ] || fail "the existing rc content was lost"
+  b=$(find "$HOME/.claude/agentic-backups" -path '*/shell/.bashrc*' 2>/dev/null | head -1 || true)
+  [ -n "$b" ] || fail "no backup of the rc was made before rewriting it"
+  cmp -s "$b" "$SB/rc.orig" || fail "the rc backup differs from the original"
+
+  echo "-- an rc with a NUL byte is left byte-identical and the line is printed"
+  reset_home
+  printf 'export A=1\n\000export B=2\n' > "$rc"
+  cp "$rc" "$SB/rc.nul"
+  bootstrap
+  expect_rc 0 "bootstrap over an rc containing a NUL byte"
+  expect_out "NUL" "bootstrap over an rc containing a NUL byte"
+  expect_out "$SRC_LINE" "bootstrap over an rc containing a NUL byte"
+  cmp -s "$rc" "$SB/rc.nul" || fail "the rc with a NUL byte was modified"
+}
+
+# ---- malformed permissions stop bootstrap and fail doctor ----
+
+case_permission_shapes() {
+  local bad
+  new_sandbox
+  export SHELL=/bin/bash
+  for bad in '{"permissions":{"allow":"Bash(ls)"}}' '{"permissions":[]}' '{"permissions":{"deny":["ok",3]}}'; do
+    echo "-- $bad"
+    reset_home
+    mkdir -p "$HOME/.claude"
+    printf '%s\n' "$bad" > "$HOME/.claude/settings.json"
+    snapshot "$HOME" > "$SB/home1"
+    bootstrap
+    expect_rc 1 "bootstrap with settings.json $bad"
+    expect_out '"permissions" must be an object' "bootstrap with settings.json $bad"
+    snapshot "$HOME" > "$SB/home2"
+    diff -u "$SB/home1" "$SB/home2" || fail "bootstrap changed HOME although settings.json is $bad"
+    doctor --skip-tools
+    expect_rc 1 "doctor with settings.json $bad"
+    expect_out "permissions must be an object with allow/ask/deny arrays of strings" "doctor with settings.json $bad"
+  done
+}
+
+# ---- brew bundle must not upgrade what is already installed ----
+
+case_brew_bundle() {
+  new_sandbox
+  export SHELL=/bin/bash
+  write_stub_brew "$SB/stub"
+  export PATH="$SB/stub:$PATH"
+  bootstrap_args_at "$REPO" --skip-claude-install
+  expect_rc 0 "bootstrap with a stub brew on PATH"
+  [ -f "$SB/brew.args" ] || fail "bootstrap never called brew"
+  grep -qxF "bundle install --no-upgrade --file=$REPO/Brewfile" "$SB/brew.args" \
+    || fail "brew was not called as 'bundle install --no-upgrade --file=...': $(cat "$SB/brew.args")"
+}
+
+# agentic.sh must source silently under bash and zsh whatever $SHELL says. The stub
+# direnv and mise print syntax only the matching shell accepts, so a hook for the
+# wrong shell writes to stderr.
+case_shell_source() {
+  local sh login t
+  new_sandbox
+  for t in direnv mise; do
+    cat > "$SB/bin/$t" <<'STUB'
+#!/bin/sh
+case "$2" in
+  bash) echo 'shopt -s extglob' ;;
+  zsh) echo 'autoload -Uz add-zsh-hook' ;;
+  *) echo "unsupported shell: $2" >&2; exit 1 ;;
+esac
+STUB
+    chmod +x "$SB/bin/$t"
+  done
+  for sh in bash zsh; do
+    command -v "$sh" >/dev/null 2>&1 || fail "$sh is not installed"
+    for login in bash zsh; do
+      # shellcheck disable=SC2016  # $1 is for the inner shell to expand
+      run env SHELL="/bin/$login" "$sh" -c 'source "$1" && type wt wtl wtrm >/dev/null' _ "$REPO/shell/agentic.sh"
+      expect_rc 0 "source agentic.sh in $sh with SHELL=$login"
+      [ ! -s "$OUT" ] || fail "source agentic.sh in $sh with SHELL=$login wrote output"
+    done
+  done
+}
+
+[ "$#" -gt 0 ] || { echo "usage: setup-tests.sh <case>... | all" >&2; exit 2; }
+if [ "$1" = all ]; then
+  set -- fresh-bash fresh-zsh bin-bash migration rc-wiring doctor-links user-rules legacy-backups \
+    repo-guards invalid-settings head-migration nonexistent-dotdot repo-spellings hardlinks rc-safety \
+    permission-shapes brew-bundle negative shell-source
+fi
+for c in "$@"; do
+  case "$c" in
+    fresh-bash) (case_fresh bash) ;;
+    fresh-zsh) (case_fresh zsh) ;;
+    # /bin/bash is 3.2 on macOS runners and 5.x on ubuntu
+    bin-bash) (BASH_UNDER_TEST=/bin/bash; case_fresh bash); (BASH_UNDER_TEST=/bin/bash; case_migration) ;;
+    migration) (case_migration) ;;
+    rc-wiring) (case_rc_wiring) ;;
+    doctor-links) (case_doctor_links) ;;
+    user-rules) (case_user_rules) ;;
+    legacy-backups) (case_legacy_backups) ;;
+    repo-guards) (case_repo_guards) ;;
+    invalid-settings) (case_invalid_settings) ;;
+    head-migration) (case_head_migration) ;;
+    nonexistent-dotdot) (case_nonexistent_dotdot) ;;
+    repo-spellings) (case_repo_spellings) ;;
+    hardlinks) (case_hardlinks) ;;
+    rc-safety) (case_rc_safety) ;;
+    permission-shapes) (case_permission_shapes) ;;
+    brew-bundle) (case_brew_bundle) ;;
+    negative) (case_negative) ;;
+    shell-source) (case_shell_source) ;;
+    *) echo "unknown case: $c" >&2; exit 2 ;;
+  esac
+  echo "PASS $c"
+done

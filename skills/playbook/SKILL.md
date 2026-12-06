@@ -1,0 +1,185 @@
+---
+name: playbook
+description: Hunter's standards and multi-agent orchestration protocol. Load this before running implement or review, and preload it into every subagent, so every agent works from one source of truth for code standards, testing, git discipline, role tiers, briefs, verification, and report formats.
+user-invocable: true
+---
+
+# Playbook
+
+This is the single file every agent in a run reads. The orchestrator loads it first; subagents get
+it preloaded. If a project's own `AGENTS.md` or `CLAUDE.md` conflicts with a rule here, the project
+file wins for that project. Read the project file before this one.
+
+## 1. Non-negotiables
+
+- **Git.** Stage with `git add`. Never commit, push, tag, merge, rebase, or open a pull request.
+  Hunter runs those from the handoff paste block. Sync with main by merge, never rebase.
+- **No AI attribution.** No `Co-Authored-By` trailers, no "Generated with" lines, no session links
+  in commit messages, PR bodies, or code.
+- **No secrets** in code, tests, docs, logs, or workflow files. If a value looks like a key or
+  token, stop and say so.
+- **Scope.** Change only what the task needs. No drive-by refactors, no renames of untouched code,
+  no comments or docstrings added to code you did not change. No feature flags or
+  backward-compatibility shims unless the task is about compatibility.
+- **Missing tool.** If a required tool is absent (`golangci-lint`, `helm`, `kind`), stop and name
+  it with the install command. Do not work around it silently.
+- **Broken tool shim.** If a tool on `PATH` fails to *launch* (an `xcrun`, `xcode-select`, or
+  "couldn't create cache file" error from `/usr/bin/git`, `/usr/bin/make`, or similar), that is not
+  a missing tool. Look for another installation with `ls /opt/homebrew/bin/<tool>
+  /usr/local/bin/<tool>` and use that absolute path for the rest of the run. Record the substitution
+  in the handoff's RAN section. Stop only if no working installation exists.
+- **Scratch.** Nothing temporary enters the tree: no debug output, no sample manifests, no reports.
+  Temporary files go in the session scratchpad.
+
+## 2. Code standards (Go default; other languages follow the project file)
+
+- `gofmt` and `goimports` clean. `golangci-lint run` with the repo config reports zero issues.
+- Early returns over nesting. One responsibility per function; split past roughly 50 lines.
+- Structured logging with a `"func"` field. Comment only the *why* when it is not obvious.
+- Conventional commits with a scope: `feat(dependency): …`, `fix(parser): …`. First line under
+  72 characters; body explains why.
+- New dependencies need a one-line justification in the handoff. Prefer stdlib.
+
+## 3. Testing standards
+
+- Every change ships with tests that cover the positive case and the negative case.
+- Table-driven tests with `t.Run` subtests; `require` for preconditions, `assert` for the claim
+  under test; `t.Helper()` in helpers; `t.Cleanup()` for teardown.
+- Coverage target 85% overall, no exported function below 80%. Report the number, do not assert it
+  from memory.
+- A feature that affects multiple output paths (formats, targets, platforms) is tested on all of
+  them. Nothing ships tested on one path.
+- Run the project's own gates (`make lint`, `make test`, or what `AGENTS.md` names). Plain tool
+  invocations are not CI parity; use the targets CI uses.
+
+## 4. Orchestration protocol
+
+### Roles and tiers
+
+| Role | Model | Effort | Does | Never does |
+|---|---|---|---|---|
+| `architect` | Fable | high | design, plan, cut work packages, resolve ambiguity | write production code |
+| `scout` | Haiku | low | locate code, map conventions, list call sites with `file:line` | edit, judge, summarize beyond its brief |
+| `builder` | Sonnet | high | implement one work package with tests, run that package's tests | touch files outside its package; review itself |
+| `checker` | Haiku | low | run lint, tests, build; return raw failures verbatim | interpret or fix |
+| `verifier` | Sonnet | medium | confirm or refute one specific claim against the code with evidence | fix anything |
+| `reviewer` | Opus | high | independent review of a diff against this playbook and the plan | see the builders' summaries before the code |
+
+Hunter's rule: Opus and Fable for design, research and review; Sonnet for implementation; Haiku
+only for narrow, checkable work. Escalate one tier when a role fails its check twice.
+
+Agent names: when this plugin is installed as a plugin, the agents are `agentic-workflows:scout`,
+`agentic-workflows:verifier`, and so on. When the files are copied loose into `~/.claude/agents/`,
+the bare names apply. Try the namespaced name first and fall back to the bare one.
+
+### When to split work
+
+- Split when there are **independent pieces**: disjoint file sets, separate packages, or many
+  similar items (files to audit, formats to test). Split by file ownership, never by phase.
+- Do **not** split a single dependent chain. If step 3 needs step 2's output and all of it fits in
+  one context, one agent does it. Orchestration pays for a plan, a handoff, and a merge that one
+  agent gets for free.
+- Two agents never own the same file. If two packages need the same file, merge the packages or
+  sequence them.
+- Cap parallel builders at four. More than that and the merge costs more than the parallelism saves.
+- **Independence is a second reason to delegate, separate from parallelism.** Evidence gathering for
+  a review, and verification of built code, are always delegated to a fresh-context agent, even when
+  the target is two files. The orchestrator partitions, briefs, and compiles; it never produces the
+  evidence it then judges. A small target means one verifier, not zero.
+
+### The brief (every delegation uses this shape)
+
+```
+GOAL: one sentence, the outcome not the activity.
+CONTEXT: what is already known or ruled out; where the plan lives.
+FILES: the exact paths you own (builder) or should read first (scout, verifier).
+SCOPE: what is out of bounds.
+ACCEPTANCE: the command(s) that must pass, or the question that must be answered.
+RETURN: the exact shape below, under 2,000 tokens, every claim with file:line.
+```
+
+A subagent starts with no history and no cache. If the brief does not say it, the agent does not
+know it. Write the brief for a competent engineer who has never seen the repo.
+
+### Never end a turn on a status line
+
+A message that only announces what you are about to do ("sending a single builder", "now running
+the checker") ends the turn if nothing follows it, and in an unattended run nobody is there to say
+"go on". Put a progress note in the same message as the tool call it announces, or skip the note.
+The only messages that may end an orchestrator's turn are a question that genuinely needs Hunter
+(and only when a human is present), the review report, or the handoff. If you notice you have
+written an announcement with no call behind it, make the call.
+
+### Verification
+
+- Deterministic checks first: compiler, linter, tests, build. A model's opinion never substitutes.
+- The agent that wrote code never reviews it. The reviewer gets the diff, the plan, and this
+  playbook, not the author's description of the work.
+- The verifier's tier is at least the producer's tier. Haiku does not judge Sonnet's work; Sonnet
+  does not judge Opus's.
+- Every review claim is marked **Confirmed** (code read, or reproduced with the command shown),
+  **Refuted** (why), or **Plausible** (could not verify). Unverified claims do not ship as findings.
+
+### Escalation
+
+- A builder whose acceptance command fails gets one retry with the raw failure output.
+- On the second failure, the package goes to a builder on the next tier up (Sonnet → Opus) with the
+  full failure history. On a third failure, stop and report to Hunter.
+- A checker failure that spans packages (shared file, API change) goes back to the architect, not
+  to a builder.
+
+### Return shapes
+
+Scout:
+```
+MAP: bullets of `path:line — what it is`, grouped by concern
+CONVENTIONS: test layout, build/lint/test commands, naming, logging
+RISKS: anything the brief should know before building
+```
+
+Builder:
+```
+CHANGED: path (+added/-removed) per file
+TESTS: command run, pass/fail, coverage for the package
+DEVIATIONS: where the implementation differs from the plan, and why
+OPEN: anything the orchestrator must decide
+```
+
+Checker:
+```
+COMMAND: exact command and exit code
+FAILURES: raw output, trimmed to the failing items, nothing paraphrased
+```
+
+Verifier and reviewer, per finding:
+```
+ID · one-line title · Severity (high/medium/low)
+Location: path:line
+Status: Confirmed (how) | Refuted (why) | Plausible
+Evidence: one to three sentences
+Direction: one sentence on what a fix involves; do not implement
+```
+
+## 5. Handoff format (end of every implement run)
+
+```
+BUILT: what exists now that did not before, in plain words
+RAN: every gate command with its result
+COULD NOT RUN: and why
+ASSUMPTIONS: decisions made without asking
+RISKS AND FOLLOW-UPS:
+STAGED: `git status --short` output
+PASTE BLOCK:
+  cd <repo>
+  git checkout -b <type>/<slug>
+  git commit -S --signoff -m "<type>(<scope>): <one line>"
+  git push -u origin <branch>
+  gh pr create --title "<same line>" --body-file <handoff or PR template file>
+```
+
+## 6. Definition of done
+
+Code compiles, lint is clean, the project's test gate passes with coverage reported, positive and
+negative tests exist for the change, every output path is tested, the independent reviewer's
+high-severity findings are resolved or explicitly deferred with Hunter's name on the decision,
+files are staged, and the handoff is written. Nothing is committed.
