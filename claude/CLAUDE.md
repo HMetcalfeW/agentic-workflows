@@ -8,6 +8,7 @@ These apply in every repo; a repo's own CLAUDE.md adds to them.
 - Report what happened: say plainly which tests failed, which steps were skipped and what is unverified.
 - Search with `rg` and `fd`. Use the dedicated file tools, not shell `cat` or `sed`.
 - Give each parallel agent its own git worktree (`wt <branch>`), never a shared working tree.
+- In a repo with a `.workstreams/` queue (it lives in the main checkout), read the queue's `README.md` before starting or resuming work, and change the queue only through `ws` (see the `workstream` skill). Never hand-edit the board table, claim directories or item front matter.
 - Keep secrets out of files, logs, commits and prompts. If you find one, stop and say so.
 - Model tiers: Opus/Fable for design, research and review; Sonnet for implementation; Haiku for narrow, checkable work.
 - For non-trivial work use the implement and review skills (idea to staged, reviewed code; verified findings). Claude Code invokes them as `/name`, Codex as `$name`.

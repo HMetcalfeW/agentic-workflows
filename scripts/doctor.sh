@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Check that this machine matches the repo: tools, Claude config links and settings,
-# Codex config (when codex is installed), shell rc.
+# Check that this machine matches the repo: tools, Claude config links and settings, the
+# ws copy in ~/.local/bin, Codex config (when codex is installed), shell rc.
 #   scripts/doctor.sh [--skip-tools]
 # --skip-tools leaves out the checks that depend on the machine (tools, claude version,
-# plugins, git signing, gh auth). The Codex checks still run when codex is installed.
+# plugins, git signing, gh auth, ws on PATH). The Codex checks still run when codex is installed.
 # Exits 1 if any check prints FAIL; warnings never fail.
 #
 # CODEX_HOME      Codex config directory (default ~/.codex), as bootstrap.sh reads it.
@@ -34,8 +34,8 @@ usage() {
   cat <<'EOF'
 Usage: doctor.sh [--skip-tools] [-h|--help]
 
-  --skip-tools  skip the tool, claude version, plugin, gh auth and git signing
-                checks (they depend on the machine, not on this repo). The Codex
+  --skip-tools  skip the tool, claude version, plugin, gh auth, git signing and
+                ws-on-PATH checks (they depend on the machine, not on this repo). The Codex
                 checks run whenever codex is installed.
   -h, --help    show this help
 
@@ -252,6 +252,29 @@ check_copy() {
   fi
 }
 
+# bin/ws is installed by bootstrap.sh as a copy at ~/.local/bin/ws, so an edit to the repo's
+# bin/ws is not live until bootstrap runs again. Whether a shell finds it depends on the
+# machine's PATH, so that check is one of the --skip-tools ones.
+check_ws() {
+  local src="$REPO/bin/ws" dst="$HOME/.local/bin/ws" found
+  echo "ws"
+  if [ ! -x "$src" ]; then
+    bad "$src is missing or not executable"
+  else
+    check_copy "ws" "$dst" "$src" exec
+  fi
+  [ "$SKIP_TOOLS" = 0 ] || return 0
+  found=$(command -v ws 2>/dev/null || true)
+  if [ "$found" = "$dst" ] || { [ -n "$found" ] && [ -e "$dst" ] && [ "$found" -ef "$dst" ]; }; then
+    ok "ws on PATH is $dst"
+  elif [ -z "$found" ]; then
+    # a missing copy already FAILed above; PATH advice would mislead
+    if [ -e "$dst" ]; then bad "ws is not on PATH; add ~/.local/bin to PATH in your shell rc"; fi
+  else
+    bad "ws on PATH is $found, expected $dst; put ~/.local/bin first on PATH in your shell rc"
+  fi
+}
+
 # Everything bootstrap.sh installs for Codex; the same targets as plan_codex there.
 check_codex_links() {
   local s a n d="$CODEX_DIR"
@@ -430,6 +453,7 @@ if [ "$SKIP_TOOLS" = 0 ]; then
   check_plugins
 fi
 check_claude_config
+check_ws
 check_codex
 check_shell_rc
 if [ "$SKIP_TOOLS" = 0 ]; then

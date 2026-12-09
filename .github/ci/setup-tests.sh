@@ -9,7 +9,7 @@
 #          repo-spellings hardlinks rc-safety permission-shapes brew-bundle negative
 #          shell-source codex-fresh codex-existing-config codex-config-conflict
 #          codex-config-invalid codex-no-python codex-githooks codex-doctor codex-drift
-#          codex-guard codex-off codex-home
+#          codex-guard codex-off codex-home ws-install
 # Set BASH_UNDER_TEST=/bin/bash to run bootstrap.sh and doctor.sh under that bash (3.2 on macOS).
 # Runs on BSD and GNU userland (macOS and Ubuntu runners).
 set -euo pipefail
@@ -259,7 +259,7 @@ reset_home() {
 make_copy() {
   COPY="$SB/copy"
   mkdir -p "$COPY"
-  cp -R "$REPO/bootstrap.sh" "$REPO/claude" "$REPO/skills" "$REPO/agents" "$REPO/shell" "$REPO/scripts" "$REPO/codex" "$COPY/"
+  cp -R "$REPO/bootstrap.sh" "$REPO/claude" "$REPO/skills" "$REPO/agents" "$REPO/shell" "$REPO/scripts" "$REPO/codex" "$REPO/bin" "$COPY/"
 }
 
 count_in() { # count_in <file> <fixed-string>: number of matching lines
@@ -1911,13 +1911,179 @@ case_codex_home() {
     || fail "hooks.json does not use the ~ spelling for the default location"
 }
 
+# bin/ws is installed as a copy in ~/.local/bin whether or not Codex is present
+case_ws_install() {
+  local ws saved_path b
+  new_sandbox
+  export SHELL=/bin/bash
+  [ -x "$REPO/bin/ws" ] || fail "test setup: $REPO/bin/ws is missing or not executable"
+  saved_path=$PATH
+  ws="$HOME/.local/bin/ws"
+
+  echo "-- a fresh bootstrap installs a regular executable copy and warns that the directory is not on PATH"
+  bootstrap
+  expect_rc 0 "first bootstrap run"
+  assert_installed "$(rc_for bash)"
+  assert_copy_of "$ws" "$REPO/bin/ws" 755
+  [ -x "$ws" ] || fail "$ws is not executable"
+  run "$ws" --version
+  expect_rc 0 "installed ws --version"
+  expect_out "ws " "installed ws --version"
+  bootstrap
+  expect_out "$HOME/.local/bin is not on PATH" "bootstrap with ~/.local/bin off PATH"
+
+  echo "-- a directory that only starts with the same name is not the directory"
+  PATH="$HOME/.local/binx:$PATH"
+  bootstrap
+  PATH=$saved_path
+  expect_rc 0 "bootstrap with ~/.local/binx on PATH"
+  expect_out "$HOME/.local/bin is not on PATH" "bootstrap with ~/.local/binx on PATH"
+
+  echo "-- with the directory on PATH there is no warning, and a rerun changes nothing"
+  PATH="$HOME/.local/bin:$PATH"
+  assert_rerun_is_noop
+  if grep -F 'is not on PATH' "$OUT" >/dev/null; then fail "bootstrap warned although ~/.local/bin is on PATH"; fi
+  doctor --skip-tools
+  expect_rc 0 "doctor --skip-tools"
+  expect_out "  ok    ws" "doctor --skip-tools"
+  if grep -E '^  (warn  .*ws|FAIL)' "$OUT" >/dev/null; then fail "doctor --skip-tools printed a ws warning or a failure on a clean install"; fi
+  doctor
+  expect_out "  ok    ws on PATH is $ws" "doctor with ~/.local/bin on PATH"
+  PATH=$saved_path
+  doctor
+  expect_out "FAIL  ws is not on PATH; add ~/.local/bin to PATH" "doctor with ~/.local/bin off PATH"
+  doctor --skip-tools
+  expect_rc 0 "doctor --skip-tools with ~/.local/bin off PATH"
+
+  echo "-- a regular file already at the path is backed up and replaced"
+  reset_home
+  mkdir -p "$HOME/.local/bin"
+  printf 'my own ws\n' > "$ws"
+  printf 'my own ws\n' > "$SB/old-ws"
+  bootstrap
+  expect_rc 0 "bootstrap over a regular file"
+  expect_out "backed up $ws" "bootstrap over a regular file"
+  assert_copy_of "$ws" "$REPO/bin/ws" 755
+  assert_backed_up "$HOME/.claude/agentic-backups/*/home/.local/bin/ws*" "$SB/old-ws" "the regular file"
+
+  echo "-- a symlink already at the path is backed up and replaced, and its target is not written through"
+  reset_home
+  mkdir -p "$HOME/.local/bin"
+  printf 'elsewhere\n' > "$SB/elsewhere"
+  ln -s "$SB/elsewhere" "$ws"
+  bootstrap
+  expect_rc 0 "bootstrap over a symlink"
+  assert_copy_of "$ws" "$REPO/bin/ws" 755
+  [ "$(cat "$SB/elsewhere")" = elsewhere ] || fail "bootstrap wrote through the symlink"
+  b=$(backup_matching "$HOME/.claude/agentic-backups/*/home/.local/bin/ws*")
+  [ -L "$b" ] && [ "$(readlink "$b")" = "$SB/elsewhere" ] || fail "the symlink was not backed up as a symlink"
+
+  echo "-- a symlink into the repo is refused and the checkout is left alone"
+  reset_home
+  make_copy
+  mkdir -p "$HOME/.local/bin"
+  ln -s "$COPY/skills/review" "$ws"
+  snapshot_copy
+  bootstrap_at "$COPY"
+  [ "$RC" -ne 0 ] || fail "bootstrap over a symlink into the repo exited 0"
+  expect_out "it is a symlink into the repo" "bootstrap over a symlink into the repo"
+  assert_copy_unchanged "bootstrap over a symlink into the repo"
+
+  echo "-- an edit to bin/ws is not live until bootstrap runs again"
+  reset_home
+  bootstrap_at "$COPY"
+  expect_rc 0 "bootstrap from the copy"
+  doctor_at "$COPY" --skip-tools
+  expect_rc 0 "doctor baseline"
+  cp "$ws" "$SB/ws-before"
+  printf '# edited\n' >> "$COPY/bin/ws"
+  doctor_at "$COPY" --skip-tools
+  expect_rc 1 "doctor after editing bin/ws"
+  expect_out "FAIL  ws differs from $COPY/bin/ws" "doctor after editing bin/ws"
+  cmp -s "$ws" "$SB/ws-before" || fail "the installed ws changed without a bootstrap"
+  bootstrap_at "$COPY"
+  expect_rc 0 "bootstrap after editing bin/ws"
+  expect_out "installed $ws" "bootstrap after editing bin/ws"
+  assert_copy_of "$ws" "$COPY/bin/ws" 755
+  assert_backed_up "$HOME/.claude/agentic-backups/*/home/.local/bin/ws*" "$SB/ws-before" "the previous ws"
+  doctor_at "$COPY" --skip-tools
+  expect_rc 0 "doctor after bootstrap"
+
+  echo "-- doctor fails on a link, a lost exec bit, and a missing or non-executable source"
+  rm "$ws"
+  ln -s "$COPY/bin/ws" "$ws"
+  doctor_at "$COPY" --skip-tools
+  expect_rc 1 "doctor with ws as a link"
+  expect_out "ws is a link, expected a copy of $COPY/bin/ws" "doctor with ws as a link"
+  rm "$ws"
+  doctor_at "$COPY" --skip-tools
+  expect_rc 1 "doctor with ws missing"
+  expect_out "ws is missing: $ws" "doctor with ws missing"
+  echo "-- with the copy missing and ~/.local/bin on PATH, doctor gives no PATH advice"
+  PATH="$HOME/.local/bin:$PATH"
+  doctor_at "$COPY"
+  PATH=$saved_path
+  expect_rc 1 "doctor with ws missing and ~/.local/bin on PATH"
+  expect_out "ws is missing: $ws" "doctor with ws missing and ~/.local/bin on PATH"
+  if grep -F 'ws is not on PATH' "$OUT" >/dev/null; then fail "doctor gave PATH advice for a missing ws copy"; fi
+  bootstrap_at "$COPY"
+  chmod 644 "$ws"
+  doctor_at "$COPY" --skip-tools
+  expect_rc 1 "doctor with ws not executable"
+  expect_out "$ws is not executable" "doctor with ws not executable"
+  bootstrap_at "$COPY"
+  expect_out "made $ws executable" "bootstrap with ws not executable"
+  chmod 644 "$COPY/bin/ws"
+  doctor_at "$COPY" --skip-tools
+  expect_rc 1 "doctor with a non-executable bin/ws"
+  expect_out "$COPY/bin/ws is missing or not executable" "doctor with a non-executable bin/ws"
+  rm "$COPY/bin/ws"
+  doctor_at "$COPY" --skip-tools
+  expect_rc 1 "doctor with no bin/ws"
+  expect_out "$COPY/bin/ws is missing or not executable" "doctor with no bin/ws"
+
+  echo "-- a checkout without bin/ws installs nothing and does not warn about PATH"
+  reset_home
+  bootstrap_at "$COPY"
+  expect_rc 0 "bootstrap without bin/ws"
+  [ ! -e "$ws" ] && [ ! -L "$ws" ] || fail "bootstrap created $ws without a bin/ws"
+  if grep -F 'is not on PATH' "$OUT" >/dev/null; then fail "bootstrap warned about PATH without a bin/ws"; fi
+
+  echo "-- --no-codex still installs ws, and touches nothing of Codex's"
+  reset_home
+  write_stub_codex
+  bootstrap_args_at "$REPO" --no-brew --skip-claude-install --no-codex
+  expect_rc 0 "bootstrap --no-codex"
+  assert_copy_of "$ws" "$REPO/bin/ws" 755
+  [ ! -e "$HOME/.codex" ] || fail "--no-codex created ~/.codex"
+  export AGENTIC_CODEX=
+  doctor --skip-tools
+  expect_rc 0 "doctor --skip-tools after --no-codex"
+  expect_out "  ok    ws" "doctor --skip-tools after --no-codex"
+
+  echo "-- Codex installed: ws is installed beside the Codex copies, and a rerun changes nothing"
+  require_toml_python || return 0
+  reset_home
+  write_stub_codex
+  bootstrap
+  expect_rc 0 "bootstrap with codex"
+  assert_copy_of "$ws" "$REPO/bin/ws" 755
+  assert_codex_links
+  PATH="$HOME/.local/bin:$PATH"
+  assert_rerun_is_noop
+  doctor --skip-tools
+  expect_rc 0 "doctor --skip-tools with codex"
+  expect_out "  ok    ws" "doctor --skip-tools with codex"
+  PATH=$saved_path
+}
+
 [ "$#" -gt 0 ] || { echo "usage: setup-tests.sh <case>... | all" >&2; exit 2; }
 if [ "$1" = all ]; then
   set -- fresh-bash fresh-zsh bin-bash migration rc-wiring doctor-links user-rules legacy-backups \
     repo-guards invalid-settings head-migration nonexistent-dotdot repo-spellings hardlinks rc-safety \
     permission-shapes brew-bundle negative shell-source codex-fresh codex-existing-config \
     codex-config-conflict codex-config-invalid codex-no-python codex-githooks codex-doctor \
-    codex-drift codex-guard codex-off codex-home
+    codex-drift codex-guard codex-off codex-home ws-install
 fi
 for c in "$@"; do
   case "$c" in
@@ -1952,6 +2118,7 @@ for c in "$@"; do
     codex-guard) (case_codex_guard) ;;
     codex-off) (case_codex_off) ;;
     codex-home) (case_codex_home) ;;
+    ws-install) (case_ws_install) ;;
     *) echo "unknown case: $c" >&2; exit 2 ;;
   esac
   echo "PASS $c"

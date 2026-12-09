@@ -5,17 +5,20 @@ stays the source of truth. The Codex files are generated from it or translated f
 `bootstrap.sh` links or copies them into place when `codex` is on your PATH. Pass `--no-codex` to
 skip all of it. The global git hooks are separate and opt-in: `--git-hooks`.
 
-In Codex, invoke the skills as `$implement`, `$review` and `$playbook`, not `/implement`.
+In Codex, invoke the skills as `$implement`, `$review`, `$workstream` and `$playbook`, not
+`/implement`. `$workstream` needs the `ws` command, which bootstrap installs for Codex and Claude Code
+alike (see [Setup](setup.md#what-bootstrap-changes)).
 
 ## What gets installed
 
 | Target | Source | Notes |
 |---|---|---|
 | `~/.codex/AGENTS.md` | `claude/CLAUDE.md` | Symlink. The global rules, shared with Claude. |
-| `~/.agents/skills/<name>` | `codex/skills/<name>` | Symlinks: `playbook`, `implement`, `review`. |
+| `~/.agents/skills/<name>` | `codex/skills/<name>` | Symlinks: `playbook`, `implement`, `review`, `workstream`. |
 | `~/.codex/agents/<role>.toml` | `codex/agents/<role>.toml` | Symlinks: the six roles. |
 | `~/.codex/rules/agentic.rules` | `codex/rules/agentic.rules` | **Copy**, mode 644. The command policy. |
 | `~/.codex/hooks/strip-attribution` | `codex/hooks/strip-attribution` | **Copy**, mode 755. A PreToolUse hook. |
+| `~/.local/bin/ws` | `bin/ws` | **Copy**, mode 755. The work-queue tool the `workstream` skill runs. Installed with or without Codex. |
 | `~/.codex/hooks.json` | `codex/hooks/hooks.fragment.json` | Merged. Your own hooks stay. |
 | `~/.codex/config.toml` | `codex/config.block.toml` | One marker block at the top of the file. |
 | `~/.codex/git-hooks/` and global `core.hooksPath` | `codex/git-hooks/` | Only with `./bootstrap.sh --git-hooks`. A copy. See [Git hooks](#git-hooks-opt-in). |
@@ -25,13 +28,14 @@ way Codex itself reads it. It must be an absolute path. The command bootstrap wr
 `hooks.json` is then the full path of the installed hook; for the default location it stays
 `~/.codex/hooks/strip-attribution`. `~/.agents/skills` does not move.
 
-The hook and the rules are copies, not links, because both decide what runs without a prompt: a
-link into the clone would let a branch switch, a bad pull or an uncommitted edit change them
-between bootstraps. Bootstrap replaces a copy only when its content differs from the repo's, after
-moving the old file (or old link) to `~/.claude/agentic-backups/<timestamp>/`. A rerun with nothing
-to change touches nothing. `scripts/doctor.sh` FAILs when a copy is missing, is a link, differs
-from the repo, or (the hook) is not executable, and tells you to run `./bootstrap.sh`. The skills,
-agents and `AGENTS.md` stay links, so `git pull` updates them.
+The hook, the rules and `ws` are copies, not links, because all three decide what runs without a
+prompt: a link into the clone would let a branch switch, a bad pull or an uncommitted edit change
+them between bootstraps. Bootstrap replaces a copy only when its content differs from the repo's,
+after moving the old file (or old link) to `~/.claude/agentic-backups/<timestamp>/`. A rerun with
+nothing to change touches nothing. After you update the hook, the rules or `bin/ws`, run
+`./bootstrap.sh` again. `scripts/doctor.sh` FAILs when a copy is missing, is a link, differs from
+the repo, or (the hook and `ws`) is not executable, and tells you to run `./bootstrap.sh`. The
+skills, agents and `AGENTS.md` stay links, so `git pull` updates them.
 
 The config block sets `default_permissions = "agentic"`, which extends Codex's `:workspace` sandbox
 and denies `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/gh` and `.env` files in the workspace. It also
@@ -191,8 +195,10 @@ control. Read these before relying on it.
   gap for flags its deny list does not name, but it prompts differently: an allow there runs under
   Claude Code's own permission modes. So `agentic.rules` allows only commands that are harmless with
   any flags (`git status`, `git add`, `git branch --show-current` and `--list`, `git worktree list`,
-  `ls`, `gh pr view/list/diff/checks`, `gh issue view`) and has **no rule** for `fd`, `rg`, `tree`,
-  `jq`, `git log/show/diff`, `go test/vet` and `make test/lint`. Those run sandboxed under the
+  `ls`, `gh pr view/list/diff/checks`, `gh issue view`, and `ws`, which writes only inside its
+  `.workstreams` queue, plus one line in `<git common dir>/info/exclude` on `ws init`, and refuses
+  symlinked queue folders or files inside the queue; the queue path itself is resolved, and its
+  target must be named `.workstreams`) and has **no rule** for `fd`, `rg`, `tree`, `jq`, `git log/show/diff`, `go test/vet` and `make test/lint`. Those run sandboxed under the
   default approval policy, so the path denies in the config block apply to them. The first-argument
   forms of the dangerous flags (`fd -x`, `rg --pre`, `go test -exec`) are still forbidden. What
   still slips through the allow rules is listed in the rules header: `git add` with `-p` or a

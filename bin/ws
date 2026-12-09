@@ -1,0 +1,2525 @@
+#!/usr/bin/env python3
+"""ws: the single writer for a repo's local .workstreams/ work queue.
+
+Items (items/<id>.md) are the truth; the table in BOARD.md is generated from them between two
+HTML comment markers; every change runs under one flock lock with atomic file replacement; a claim
+is the directory claims/<id>/ and its liveness comes from process probes and file mtimes.
+Standard library only; runs on Python 3.9+.
+"""
+import argparse
+import collections
+import datetime
+import errno
+import fcntl
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+VERSION = "ws 1"
+ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+KEY_RE = re.compile(r"^([A-Za-z_][\w-]*):(.*)$")
+FENCE_RE = re.compile(r"^ {0,3}(```|~~~)")
+SECTION_NAMES = ("goal", "next step", "acceptance", "log")
+NOFOLLOW = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+CLAIM_FILES = ("owner.txt", "owner.md", "session.json", "heartbeat")
+SHOWN_LIMIT = 120
+OPEN_STATES = ("queued", "blocked")
+ACTIVE = ("claimed", "building", "review", "fixing", "ci")
+PARKED = ("staged", "merged")
+FINISHED = ("installed", "verified", "done")
+STATES = OPEN_STATES + ACTIVE + PARKED + FINISHED
+LANDED = ("merged", "installed", "verified", "done")
+BOARD_ORDER = ("claimed", "building", "review", "fixing", "ci", "staged", "merged", "blocked",
+               "queued", "installed", "verified", "done")
+BEGIN = "<!-- ws:board:begin - generated from items/ by ws; change items with ws, not this table -->"
+END = "<!-- ws:board:end -->"
+HEADER = "| id | Workstream | State | Owner | Branch / PR | Depends on | Next step |"
+SEPARATOR = "|---|---|---|---|---|---|---|"
+INVALID_TITLE = "(front matter does not parse; run ws check)"
+CELL_LIMIT = 240
+README = """# Workstream queue (local, never committed)
+
+Every agent session working on this repo shares this folder. It is managed by `ws`; run `ws --help`.
+
+- `BOARD.md`: the table is generated from the items. Notes go outside the markers.
+- `items/<id>.md`: one file per workstream. `ws` writes the front matter, Next step and Log.
+  Goal and Acceptance are prose you edit.
+- `claims/<id>/`: exists while a session holds the item.
+- `archive/`: finished items, moved by `ws archive`.
+- `artifacts/<id>/`: anything an item needs to keep.
+- `ws.json` (optional): `{"ttl_minutes": 60}`.
+
+## Repo policy
+
+Add this repo's own rules here: what each state means, who merges, who installs.
+"""
+
+
+class WsError(Exception):
+    def __init__(self, code, message):
+        Exception.__init__(self, message)
+        self.code = code
+        self.message = message
+
+
+def die(code, message):
+    raise WsError(code, message)
+
+
+def warn(message):
+    sys.stderr.write("ws: %s\n" % message)
+
+
+# ---------------------------------------------------------------- files and text
+
+def read_text(path):
+    with open(path, "rb") as handle:
+        return handle.read().decode("utf-8", "surrogateescape")
+
+
+def lstat_or_none(path):
+    try:
+        return os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def is_regular(path):
+    found = lstat_or_none(path)
+    return found is not None and stat.S_ISREG(found.st_mode)
+
+
+def is_real_dir(path):
+    found = lstat_or_none(path)
+    return found is not None and stat.S_ISDIR(found.st_mode)
+
+
+def refuse_link(path, what=None):
+    if os.path.islink(path):
+        die(3, "%s is a symlink; ws will not write through it" % (what or path))
+
+
+def ensure_dir(path):
+    """Creates a queue folder if it is missing; refuses one that is a symlink or not a folder."""
+    try:
+        os.mkdir(path)
+    except FileExistsError:
+        pass
+    if not is_real_dir(path):
+        die(3, "%s is a symlink or not a directory; ws will not write through it" % path)
+
+
+def fsync_dir(directory):
+    try:
+        fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def publish(tmp, path, exclusive):
+    if exclusive:
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            die(3, "%s already exists; ws will not replace it" % os.path.basename(path))
+        except OSError:
+            if os.path.lexists(path):
+                die(3, "%s already exists; ws will not replace it" % os.path.basename(path))
+        else:
+            os.unlink(tmp)
+            return
+    os.replace(tmp, path)
+
+
+def atomic_write(path, text, strict=True, exclusive=False):
+    """Writes through a fresh O_EXCL temp file, then renames it into place.
+
+    strict refuses a symlink or odd file at the target and a symlinked folder; it is on for
+    everything inside the queue. exclusive refuses to replace an existing file.
+    """
+    directory, name = os.path.split(path)
+    found = lstat_or_none(path)
+    if strict:
+        refuse_link(directory)
+        if found is not None and not stat.S_ISREG(found.st_mode):
+            die(3, "%s is %s; ws will not replace it" % (
+                name, "a symlink" if stat.S_ISLNK(found.st_mode) else "not a regular file"))
+    mode = stat.S_IMODE(found.st_mode) if found is not None and stat.S_ISREG(found.st_mode) else 0o644
+    fd, tmp = tempfile.mkstemp(prefix=".%s." % name, suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            os.fchmod(handle.fileno(), mode)
+            handle.write(text.encode("utf-8", "surrogateescape"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        publish(tmp, path, exclusive)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    fsync_dir(directory)
+
+
+def stamp(ts=None):
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
+
+
+def unquote(value):
+    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+        return value[1:-1]
+    return value
+
+
+def one_line(text):
+    return re.sub(r"\s*[\r\n]+\s*", " ", text).strip()
+
+
+def norm(text):
+    text = " ".join((text or "").split()).lower()
+    return "" if text in ("—", "-", "–") else text
+
+
+def fmt_idle(seconds):
+    if seconds is None:
+        return "-"
+    minutes = int(max(seconds, 0) // 60)
+    if minutes < 1:
+        return "<1m"
+    if minutes < 60:
+        return "%dm" % minutes
+    if minutes < 48 * 60:
+        return "%dh%02dm" % (minutes // 60, minutes % 60)
+    return "%dd" % (minutes // 1440)
+
+
+def parse_list(value):
+    value = unquote(value.strip())
+    if value.startswith("[") and value.endswith("]"):
+        value = value[1:-1]
+    parts = [p.strip().strip("\"'") for p in re.split(r"[,\s]+", value)]
+    return [p for p in parts if p]
+
+
+def fmt_list(ids):
+    return "[%s]" % ", ".join(ids)
+
+
+def fence_step(fence, line):
+    """Returns (fence after this line, whether the line is a fence line).
+
+    A line that opens a fence and repeats the same fence string later on the line is inline code,
+    not an opening fence.
+    """
+    match = FENCE_RE.match(line)
+    if not match:
+        return fence, False
+    if fence is None:
+        if line.find(match.group(1), match.end()) != -1:
+            return None, False
+        return match.group(1)[0], True
+    if fence == match.group(1)[0]:
+        return None, True
+    return fence, True
+
+
+def fence_open(lines):
+    """True when the lines end inside a fenced code block, which would hide later headings."""
+    fence = None
+    for line in lines:
+        fence = fence_step(fence, line)[0]
+    return fence is not None
+
+
+def require_balanced(text, what):
+    if text and fence_open(text.split("\n")):
+        die(2, "%s has an unclosed code fence (``` or ~~~); close it or remove it" % what)
+
+
+def require_one_line(key, value):
+    if value and ("\n" in value or "\r" in value):
+        die(2, "the value of %s must be one line" % key)
+
+
+def log_text(base, message):
+    return base + (": " + one_line(message) if message else "")
+
+
+# ---------------------------------------------------------------- items
+
+class Item(object):
+    """One item file, kept as lines so that bytes ws does not own are never touched."""
+
+    def __init__(self, stem, text):
+        self.stem = stem
+        self.final_nl = text.endswith("\n")
+        body = text[:-1] if self.final_nl else text
+        self.lines = body.split("\n") if text else []
+        self.link = False
+        self.reparse()
+        self.base_log = collections.Counter(self.log_lines())
+
+    @classmethod
+    def symlink(cls, stem):
+        """A stand-in for items/<stem>.md when that path is a symlink: invalid, never followed."""
+        item = cls(stem, "")
+        item.link = True
+        item.status, item.err = "bad", "it is a symlink; ws will not follow it"
+        return item
+
+    @property
+    def valid_stem(self):
+        return bool(ID_RE.fullmatch(self.stem))
+
+    @property
+    def parsed(self):
+        return self.status == "ok" and self.valid_stem
+
+    def text(self):
+        out = "\n".join(self.lines)
+        return out + "\n" if self.final_nl else out
+
+    def reparse(self):
+        self.fm = {}
+        self.key_line = {}
+        self.close = -1
+        self.status = "ok"
+        self.err = ""
+        if not self.lines or self.lines[0].rstrip() != "---":
+            self.status, self.err = "nofm", "no front matter"
+            return
+        for i in range(1, len(self.lines)):
+            if self.lines[i].rstrip() == "---":
+                self.close = i
+                break
+        if self.close < 0:
+            self.status, self.err = "bad", "front matter is not closed by a --- line"
+            return
+        self._read_front_matter()
+
+    def _read_front_matter(self):
+        for i in range(1, self.close):
+            line = self.lines[i]
+            if "\r" in line:
+                return self._fail(i, "carriage return")
+            if not line.strip() or line.startswith("#"):
+                continue
+            match = KEY_RE.match(line)
+            if not match:
+                return self._fail(i, "not a key: value line")
+            if match.group(1) in self.fm:
+                return self._fail(i, "duplicate key %s" % match.group(1))
+            self.fm[match.group(1)] = match.group(2).strip()
+            self.key_line[match.group(1)] = i
+
+    def _fail(self, index, why):
+        self.status = "bad"
+        self.err = "front matter line %d: %s" % (index + 1, why)
+
+    def get(self, key):
+        return unquote(self.fm.get(key, ""))
+
+    def deps(self):
+        return parse_list(self.fm.get("depends_on", ""))
+
+    def state(self):
+        return self.get("state")
+
+    def set(self, key, value):
+        if key in self.fm and unquote(self.fm[key]) == value:
+            return
+        line = "%s: %s" % (key, value) if value else "%s:" % key
+        if key in self.key_line:
+            self.lines[self.key_line[key]] = line
+        else:
+            self.lines.insert(self.close, line)
+        self.reparse()
+
+    def _heads(self, start, use_fences):
+        fence, heads = None, []
+        for i in range(start, len(self.lines)):
+            line = self.lines[i]
+            fence, is_fence = fence_step(fence, line) if use_fences else (None, False)
+            if is_fence:
+                continue
+            if fence is None and line.startswith("## "):
+                heads.append(i)
+        return heads
+
+    def sections(self):
+        start = self.close + 1 if self.status == "ok" else 0
+        # a fence left open at the end hides every later heading, so trust the headings instead
+        heads = self._heads(start, not fence_open(self.lines[start:]))
+        ends = heads[1:] + [len(self.lines)]
+        return [(self.lines[h][3:].strip().lower(), h, e) for h, e in zip(heads, ends)]
+
+    def section(self, name):
+        for found, start, end in self.sections():
+            if found == name:
+                return start, end
+        return None
+
+    def next_text(self):
+        sec = self.section("next step")
+        if sec is None:
+            return None
+        return "\n".join(self.lines[sec[0] + 1:sec[1]]).strip("\n").strip()
+
+    def log_lines(self):
+        sec = self.section("log")
+        return [ln.strip() for ln in self.lines[sec[0] + 1:sec[1]] if ln.strip()] if sec else []
+
+    def require_log_kept(self, base=None):
+        lost = (self.base_log if base is None else base) - collections.Counter(self.log_lines())
+        if lost:
+            die(3, "refusing to write items/%s.md: it would drop %d existing log line(s)" % (
+                self.stem, sum(lost.values())))
+
+    def _known_end(self, start, end):
+        """The section ends no later than the next ws section heading, fenced or not."""
+        for i in range(start + 1, end):
+            line = self.lines[i]
+            if line.startswith("## ") and line[3:].strip().lower() in SECTION_NAMES:
+                return i
+        return end
+
+    def _trim_end(self, start, end):
+        while end > start + 1 and not self.lines[end - 1].strip():
+            end -= 1
+        return end
+
+    def replace_next(self, text):
+        require_balanced(text, "the Next step text")
+        new = text.strip("\n").split("\n") if text.strip() else []
+        sec = self.section("next step")
+        if sec:
+            start, end = sec
+            end = self._known_end(start, end)
+            keep = self._trim_end(start, end)
+            self.lines[start:end] = [self.lines[start]] + new + self.lines[keep:end]
+        else:
+            self._insert_next(new)
+        self.final_nl = True
+        self.reparse()
+
+    def _insert_next(self, new):
+        log = self.section("log")
+        block = ["## Next step"] + new
+        if log:
+            self.lines[log[0]:log[0]] = block + [""]
+            return
+        if self.lines and self.lines[-1].strip():
+            block = [""] + block
+        self.lines.extend(block)
+
+    def append_log(self, name, text):
+        line = "- %s %s: %s" % (stamp(), name, one_line(text))
+        sec = self.section("log")
+        if sec:
+            self.lines.insert(self._trim_end(sec[0], sec[1]), line)
+        else:
+            if self.lines and self.lines[-1].strip():
+                self.lines.append("")
+            self.lines.extend(["## Log", line])
+        self.final_nl = True
+        self.reparse()
+
+    def worktrees(self):
+        return [unquote(p.strip()) for p in self.fm.get("worktree", "").split(",") if p.strip()]
+
+
+def item_template(iid, title, state, deps, fields, who, message):
+    now = stamp()
+    lines = ["---", "id: " + iid, "title: " + title, "state: " + state, "owner:",
+             "branch:" + (" " + fields["branch"] if fields.get("branch") else ""),
+             "worktree:", "pr:", "depends_on: " + fmt_list(deps),
+             "plan:" + (" " + fields["plan"] if fields.get("plan") else ""),
+             "updated: " + now, "---"]
+    for head, key in (("Goal", "goal"), ("Next step", "next"), ("Acceptance", "acceptance")):
+        lines.append("## " + head)
+        require_balanced(fields.get(key), "--%s text" % key)
+        if fields.get(key):
+            lines.extend(fields[key].strip("\n").split("\n"))
+    lines.append("## Log")
+    lines.append("- %s %s: %s" % (now, who, log_text("created", message)))
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------- claims
+
+class Claim(object):
+    def __init__(self, cid, path):
+        self.id = cid
+        self.path = path
+        self.line = ""
+        self.name = None
+        self.doc = None
+        self.owner_file = None
+        self.unsafe = [n for n in CLAIM_FILES if os.path.lexists(os.path.join(path, n))
+                       and not is_regular(os.path.join(path, n))]
+        for fname in ("owner.txt", "owner.md"):
+            candidate = os.path.join(path, fname)
+            if is_regular(candidate):
+                self.owner_file = candidate
+                self.line = read_text(candidate).split("\n", 1)[0].strip()
+                break
+        self.name = parse_owner(self.line)
+        self._read_doc()
+
+    def require_plain(self):
+        if self.unsafe:
+            die(3, "claims/%s/%s is a symlink or not a regular file; ws will not write through "
+                   "it; remove it by hand" % (self.id, self.unsafe[0]))
+
+    def _read_doc(self):
+        if "session.json" in self.unsafe:
+            return
+        try:
+            doc = json.loads(read_text(os.path.join(self.path, "session.json")))
+        except (OSError, ValueError):
+            return
+        if isinstance(doc, dict) and self.name is not None and doc.get("owner") == self.name:
+            self.doc = doc
+
+    @property
+    def holder(self):
+        return self.name or self.line[:80] or "(no owner file)"
+
+    @property
+    def kind(self):
+        return "ws claim" if self.doc else "hand-made claim"
+
+    def tool(self):
+        if self.doc and self.doc.get("tool"):
+            return str(self.doc["tool"])
+        match = re.search(r"\((claude|codex|unknown)\)", self.line)
+        return match.group(1) if match else "unknown"
+
+    def session(self):
+        sess = self.doc.get("session") if self.doc else None
+        return sess if isinstance(sess, dict) and "pid" in sess else None
+
+    def since(self):
+        if self.doc and self.doc.get("claimed_at"):
+            return str(self.doc["claimed_at"])
+        parts = self.line.split("|")
+        return parts[1].strip() if len(parts) > 1 else "unknown"
+
+
+def parse_owner(line):
+    head = re.split(r" \(|\||,| ·", line, maxsplit=1)[0].strip()
+    return head if head and " " not in head else None
+
+
+def owns(claim, name):
+    return claim is not None and claim.name is not None and claim.name == name
+
+
+def owner_line(name, tool, note=None):
+    when = time.strftime("%Y-%m-%d %H:%M %Z").strip()
+    return "%s (%s) | %s" % (name, tool, when) + (" | " + note if note else "")
+
+
+def write_session_doc(path, name, tool, session, claimed_at=None):
+    when = claimed_at or datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+    doc = {"v": 1, "owner": name, "tool": tool, "claimed_at": when, "session": session}
+    atomic_write(os.path.join(path, "session.json"), json.dumps(doc) + "\n")
+
+
+def write_claim_files(path, name, tool, session, note=None):
+    atomic_write(os.path.join(path, "owner.txt"), owner_line(name, tool, note) + "\n")
+    write_session_doc(path, name, tool, session)
+    touch_heartbeat(path)
+
+
+def touch_heartbeat(path):
+    refuse_link(path)
+    beat = os.path.join(path, "heartbeat")
+    found = lstat_or_none(beat)
+    if found is not None and not stat.S_ISREG(found.st_mode):
+        die(3, "%s is a symlink or not a regular file; ws will not write through it" % beat)
+    try:
+        fd = os.open(beat, os.O_WRONLY | os.O_CREAT | NOFOLLOW, 0o644)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", errno.ELOOP)):
+            die(3, "%s is a symlink; ws will not write through it" % beat)
+        raise
+    try:
+        os.utime(fd, None)
+    finally:
+        os.close(fd)
+
+
+def remove_claim(qpath, cid):
+    src = os.path.join(qpath, "claims", cid)
+    if not is_real_dir(src):
+        die(3, "claims/%s is a symlink or not a directory; remove it by hand" % cid)
+    dst = os.path.join(qpath, "claims", ".%s.released.%d" % (cid, os.getpid()))
+    os.rename(src, dst)
+    shutil.rmtree(dst, ignore_errors=True)
+
+
+# ---------------------------------------------------------------- process probes
+
+Proc = collections.namedtuple("Proc", "ppid lstart args")
+Verdict = collections.namedtuple("Verdict", "kind reasons idle")
+
+
+def run_probe(argv, timeout):
+    # a fixed locale and zone make the start strings of ps comparable across sessions
+    env = dict(os.environ, LC_ALL="C", TZ="UTC")
+    try:
+        done = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, timeout=timeout, env=env)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done
+
+
+def parse_ps(output):
+    procs = {}
+    for line in output.splitlines():
+        parts = line.split(None, 7)
+        if len(parts) < 7:
+            continue
+        try:
+            pid, ppid = int(parts[0]), int(parts[1])
+        except ValueError:
+            continue
+        procs[pid] = Proc(ppid, " ".join(parts[2:7]), parts[7] if len(parts) > 7 else "")
+    return procs or None
+
+
+def parse_lsof(output):
+    cwds, pid, seen = {}, None, False
+    for line in output.splitlines():
+        if line.startswith("p"):
+            seen = True
+            pid = int(line[1:]) if line[1:].isdigit() else None
+        elif line.startswith("n") and pid is not None:
+            cwds[pid] = line[1:]
+    return cwds if seen else None
+
+
+class Probes(object):
+    """Runs ps and lsof at most once each; None means the probe could not tell."""
+
+    def __init__(self):
+        self._procs = self._cwds = None
+        self._ran = set()
+
+    def procs(self):
+        if "ps" not in self._ran:
+            self._ran.add("ps")
+            done = run_probe(["ps", "-A", "-ww", "-o", "pid=", "-o", "ppid=", "-o", "lstart=",
+                              "-o", "args="], 5)
+            if done is not None and done.returncode == 0:
+                procs = parse_ps(done.stdout.decode("utf-8", "replace"))
+                # a table without this very process is partial (a sandbox): it proves nothing
+                self._procs = procs if procs is not None and os.getpid() in procs else None
+        return self._procs
+
+    def cwds(self):
+        if "lsof" not in self._ran:
+            self._ran.add("lsof")
+            done = run_probe(["lsof", "-nP", "-d", "cwd", "-Fpn"], 10)
+            if done is not None:
+                self._cwds = parse_lsof(done.stdout.decode("utf-8", "replace"))
+        return self._cwds
+
+
+def start_pid():
+    raw = os.environ.get("WS_PARENT_PID", "")
+    return int(raw) if raw.isdigit() else os.getppid()
+
+
+def find_session(procs):
+    if procs is None:
+        return None
+    pid = start_pid()
+    for _ in range(64):
+        proc = procs.get(pid)
+        if proc is None:
+            return None
+        words = proc.args.split()
+        name = os.path.basename(words[0]) if words else ""
+        if name in ("claude", "codex") and "app-server" not in words:
+            return {"pid": pid, "start": proc.lstart, "name": name}
+        if proc.ppid <= 1:
+            return None
+        pid = proc.ppid
+    return None
+
+
+def env_tool():
+    if os.environ.get("CLAUDECODE"):
+        return "claude"
+    if os.environ.get("CODEX_SANDBOX"):
+        return "codex"
+    return "unknown"
+
+
+def descendants(procs, roots):
+    found, todo = set(roots), list(roots)
+    while todo:
+        parent = todo.pop()
+        for pid, proc in procs.items():
+            if proc.ppid == parent and pid not in found:
+                found.add(pid)
+                todo.append(pid)
+    return found
+
+
+def fold(path):
+    return path.lower() if sys.platform == "darwin" else path
+
+
+# ---------------------------------------------------------------- queue, lock, config
+
+class Queue(object):
+    def __init__(self, path, cfg):
+        self.path = path
+        self.main = os.path.dirname(path)
+        self.ttl = cfg["ttl_minutes"]
+        self.unknown_keys = cfg["unknown"]
+
+    def p(self, *parts):
+        return os.path.join(self.path, *parts)
+
+
+def load_config(qpath):
+    cfg = {"ttl_minutes": 60, "unknown": []}
+    path = os.path.join(qpath, "ws.json")
+    if not os.path.exists(path):
+        return cfg
+    try:
+        data = json.loads(read_text(path))
+    except (OSError, ValueError) as exc:
+        die(2, "invalid ws.json: %s" % exc)
+    if not isinstance(data, dict):
+        die(2, "invalid ws.json: not a JSON object")
+    if "ttl_minutes" in data:
+        ttl = data["ttl_minutes"]
+        if isinstance(ttl, bool) or not isinstance(ttl, int) or ttl < 1:
+            die(2, "invalid ws.json: ttl_minutes must be a positive integer")
+        cfg["ttl_minutes"] = ttl
+    cfg["unknown"] = sorted(k for k in data if k != "ttl_minutes")
+    return cfg
+
+
+def run_git(argv, cwd=None):
+    try:
+        return subprocess.run(["git"] + argv, cwd=cwd, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def git_common_dir(cwd=None):
+    done = run_git(["rev-parse", "--git-common-dir"], cwd)
+    if done is None:
+        die(2, "git is not available; pass --queue DIR or set WS_QUEUE")
+    if done.returncode != 0:
+        die(2, "not inside a git repository; pass --queue DIR or set WS_QUEUE")
+    out = done.stdout.decode("utf-8", "replace").strip()
+    return os.path.realpath(os.path.join(cwd or os.getcwd(), out))
+
+
+def discover_queue(args):
+    raw = getattr(args, "queue", None) or os.environ.get("WS_QUEUE")
+    default = not raw
+    if default:
+        raw = os.path.join(os.path.dirname(git_common_dir()), ".workstreams")
+    path = os.path.realpath(raw)
+    if os.path.basename(path) != ".workstreams":
+        die(2, "the queue directory must be named .workstreams, got %s" % path)
+    return path, default
+
+
+def open_queue(args):
+    path, _ = discover_queue(args)
+    if not os.path.isdir(path):
+        die(2, "no queue at %s; run `ws init`" % path)
+    return Queue(path, load_config(path))
+
+
+def identity(args, required=True):
+    name = getattr(args, "as_name", None) or os.environ.get("WS_AGENT")
+    if not name:
+        if required:
+            die(2, "who are you? pass --as NAME or set WS_AGENT")
+        return None
+    if not NAME_RE.fullmatch(name):
+        die(2, "invalid name %r: use letters, digits, '.', '_' or '-' (at most 64)" % name)
+    return name
+
+
+class QueueLock(object):
+    def __init__(self, queue, exclusive):
+        self.path = queue.p(".ws.lock")
+        self.exclusive = exclusive
+        self.fd = None
+
+    def _open(self):
+        found = lstat_or_none(self.path)
+        if found is not None and stat.S_ISLNK(found.st_mode):
+            die(3, "cannot open the queue lock: .ws.lock is a symlink; remove it by hand")
+        if found is not None and not stat.S_ISREG(found.st_mode):
+            if self.exclusive:
+                die(3, "cannot open the queue lock: .ws.lock is not a regular file")
+            return False
+        try:
+            self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT | NOFOLLOW, 0o644)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", errno.ELOOP)):
+                die(3, "cannot open the queue lock: .ws.lock is a symlink; remove it by hand")
+            if self.exclusive:
+                die(2, "cannot open the queue lock: %s" % exc)
+            return False
+        if not stat.S_ISREG(os.fstat(self.fd).st_mode):
+            os.close(self.fd)
+            self.fd = None
+            die(3, "cannot open the queue lock: .ws.lock is not a regular file")
+        return True
+
+    def __enter__(self):
+        if not self._open():
+            return self
+        self._acquire()
+        if self.exclusive:
+            os.ftruncate(self.fd, 0)
+            os.write(self.fd, ("%d\n" % os.getpid()).encode())
+        return self
+
+    def _timeout(self):
+        raw = os.environ.get("WS_LOCK_TIMEOUT", "30")
+        try:
+            return max(float(raw), 0.0)
+        except ValueError:
+            die(2, "invalid WS_LOCK_TIMEOUT %r" % raw)
+
+    def _acquire(self):
+        op = fcntl.LOCK_EX if self.exclusive else fcntl.LOCK_SH
+        deadline = time.monotonic() + self._timeout()
+        while True:
+            try:
+                fcntl.flock(self.fd, op | fcntl.LOCK_NB)
+                return
+            except OSError as exc:
+                if exc.errno not in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                    raise
+            if time.monotonic() >= deadline:
+                holder = os.pread(self.fd, 32, 0).decode("ascii", "replace").strip() or "?"
+                os.close(self.fd)
+                self.fd = None
+                die(4, "queue is locked by another ws (pid %s)" % holder)
+            time.sleep(0.05)
+
+    def __exit__(self, *exc):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+
+# ---------------------------------------------------------------- board
+
+class BoardFile(object):
+    def __init__(self, qpath):
+        path = os.path.join(qpath, "BOARD.md")
+        self.path = path
+        self.text = read_text(path) if is_regular(path) else None
+        self.lines = self.text.split("\n") if self.text is not None else []
+        self.span = None
+        self.state = "missing" if self.text is None else "none"
+        if os.path.islink(path):
+            self.state = "link"
+        elif self.text is None and os.path.lexists(path):
+            self.state = "notfile"
+        if self.text is None:
+            return
+        begins = [i for i, ln in enumerate(self.lines) if ln.startswith("<!-- ws:board:begin")]
+        ends = [i for i, ln in enumerate(self.lines) if ln.startswith("<!-- ws:board:end")]
+        if len(begins) == 1 and len(ends) == 1 and begins[0] < ends[0]:
+            self.span, self.state = (begins[0], ends[0]), "ok"
+        elif begins or ends:
+            self.state = "bad"
+
+
+def rank(item):
+    if not item.parsed:
+        return len(BOARD_ORDER) + 1
+    state = item.state()
+    return BOARD_ORDER.index(state) if state in BOARD_ORDER else len(BOARD_ORDER)
+
+
+def cut_cell(text):
+    if len(text) <= CELL_LIMIT:
+        return text
+    head = text[:CELL_LIMIT]
+    if text[CELL_LIMIT] != " " and " " in head:
+        head = head[:head.rfind(" ")]
+    return head.rstrip() + " …"
+
+
+def next_cell(item):
+    text = item.next_text()
+    if not text:
+        return ""
+    para = []
+    for line in text.split("\n"):
+        if not line.strip():
+            break
+        para.append(line)
+    return cut_cell(" ".join(" ".join(para).split()))
+
+
+def cell(text):
+    text = text.replace("|", "\\|").replace("\r", "\\r").replace("\n", "\\n") if text else ""
+    return text or "—"
+
+
+def board_row(item):
+    if not item.parsed:
+        return "| %s | %s | invalid | — | — | — | — |" % (cell(item.stem), INVALID_TITLE)
+    cells = [item.stem, item.get("title"), item.state(), item.get("owner"),
+             item.get("pr") or item.get("branch"), ", ".join(item.deps()), next_cell(item)]
+    return "| " + " | ".join(cell(c) for c in cells) + " |"
+
+
+def generate_region(items):
+    ordered = sorted((it for it in items.values() if it.valid_stem),
+                     key=lambda it: (rank(it), it.stem))
+    return [BEGIN, HEADER, SEPARATOR] + [board_row(it) for it in ordered] + [END]
+
+
+def region_text(lines):
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------- context
+
+class Ctx(object):
+    """Everything one command sees: the queue as read inside the lock, and what it will write."""
+
+    def __init__(self, queue, args, me):
+        self.q, self.args, self.me = queue, args, me
+        self.items, self.archived, self.claims, self.badclaims = {}, set(), {}, []
+        self.dirty, self.steps, self.out = collections.OrderedDict(), [], []
+        self.created = set()
+        self.exit_code = 0
+        self.board_mode = "write"
+        self.probes = Probes()
+        self._session = False
+        self._own = None
+        self._load()
+        self.board = BoardFile(queue.path)
+
+    def _dir(self, sub):
+        """The folder's path when it is a real directory; a symlink or file is recorded as bad."""
+        path = self.q.p(sub)
+        if is_real_dir(path):
+            return path
+        if os.path.lexists(path):
+            self.baddirs.append(sub)
+        return None
+
+    def _load(self):
+        self.baddirs = []
+        idir, adir, cdir = self._dir("items"), self._dir("archive"), self._dir("claims")
+        for name in sorted(os.listdir(idir)) if idir else []:
+            path = os.path.join(idir, name)
+            if not name.endswith(".md") or name.startswith("."):
+                continue
+            if os.path.islink(path):
+                self.items[name[:-3]] = Item.symlink(name[:-3])
+            elif is_regular(path):
+                self.items[name[:-3]] = Item(name[:-3], read_text(path))
+        if adir:
+            self.archived = set(n[:-3] for n in os.listdir(adir)
+                                if n.endswith(".md") and not n.startswith("."))
+        for name in sorted(os.listdir(cdir)) if cdir else []:
+            if name.startswith("."):
+                continue
+            if is_real_dir(os.path.join(cdir, name)):
+                self.claims[name] = Claim(name, os.path.join(cdir, name))
+            else:
+                self.badclaims.append(name)
+
+    def require_safe_dirs(self):
+        if self.baddirs:
+            die(3, "%s/ is a symlink or not a directory; ws will not write through it; "
+                   "fix it by hand" % self.baddirs[0])
+
+    def step(self, phase, message, fn):
+        self.steps.append((phase, message, fn))
+
+    def touch(self, item, message):
+        item.set("updated", stamp())
+        item.require_log_kept()
+        self.dirty[item.stem] = message
+
+    def session(self):
+        if self._session is False:
+            self._session = find_session(self.probes.procs())
+        return self._session
+
+    def tool(self):
+        sess = self.session()
+        return sess["name"] if sess else env_tool()
+
+    def own_pids(self):
+        """The caller's ancestor chain plus everything its own session started."""
+        if self._own is None:
+            own = {os.getpid(), start_pid()}
+            procs = self.probes.procs()
+            if procs is not None:
+                pid = start_pid()
+                for _ in range(64):
+                    proc = procs.get(pid)
+                    if proc is None or proc.ppid <= 1:
+                        break
+                    pid = proc.ppid
+                    own.add(pid)
+                roots = {os.getpid()}
+                if self.session():
+                    roots.add(self.session()["pid"])
+                own |= descendants(procs, roots)
+            self._own = own
+        return self._own
+
+
+def landed(ctx, dep):
+    if dep in ctx.archived:
+        return True
+    item = ctx.items.get(dep)
+    return item is not None and item.parsed and item.state() in LANDED
+
+
+def get_item(ctx, iid, write=True):
+    if not ID_RE.fullmatch(iid or ""):
+        die(2, "invalid item id %r" % iid)
+    item = ctx.items.get(iid)
+    if item is None:
+        die(2, "unknown item %s" % iid)
+    if write:
+        require_parsed(item)
+    return item
+
+
+def require_parsed(item):
+    if not item.parsed:
+        die(3, "items/%s.md does not parse (%s); fix it by hand or run ws adopt; ws will not "
+               "rewrite it" % (item.stem, item.err or "not a valid id"))
+
+
+def read_arg(text):
+    return sys.stdin.read().rstrip("\n") if text == "-" else text
+
+
+# ---------------------------------------------------------------- liveness
+
+def worktree_dirs(queue, item):
+    found = []
+    for raw in (item.worktrees() if item else []):
+        options = [raw] if os.path.isabs(raw) else [os.path.join(os.path.dirname(queue.main), raw),
+                                                    os.path.join(queue.main, raw)]
+        for option in options:
+            if os.path.isdir(option):
+                real = os.path.realpath(option)
+                if real not in found:
+                    found.append(real)
+                break
+    return found
+
+
+def git_dir_of(tree):
+    dotgit = os.path.join(tree, ".git")
+    if os.path.isdir(dotgit):
+        return dotgit
+    try:
+        match = re.match(r"gitdir:\s*(.*)", read_text(dotgit).strip())
+    except OSError:
+        return None
+    if not match:
+        return None
+    return os.path.join(tree, match.group(1).strip())
+
+
+def newest_activity(queue, claim, item, trees):
+    paths = [(os.path.join(claim.path, n), n) for n in ("heartbeat", "owner.txt", "owner.md")]
+    paths.append((claim.path, "claim directory"))
+    if item:
+        paths.append((queue.p("items", item.stem + ".md"), "item file"))
+    for tree in trees:
+        gdir = git_dir_of(tree)
+        if gdir:
+            paths.extend((os.path.join(gdir, n), "worktree " + n) for n in ("HEAD", "index"))
+    best = None
+    for path, label in paths:
+        try:
+            mtime = os.lstat(path).st_mtime if label in CLAIM_FILES else os.stat(path).st_mtime
+        except OSError:
+            continue
+        if best is None or mtime > best[0]:
+            best = (mtime, label)
+    return best
+
+
+def session_probe(ctx, claim):
+    sess = claim.session()
+    if sess is None:
+        return "none", "no session recorded"
+    procs = ctx.probes.procs()
+    if procs is None:
+        return "unknown", "ps could not be run, so the session %s is unverified" % sess.get("pid")
+    proc = procs.get(sess.get("pid"))
+    label = "session %s (%s)" % (sess.get("pid"), sess.get("name", "?"))
+    if proc is not None and proc.lstart == sess.get("start"):
+        return "yes", label + " is still running"
+    return "no", label + " is gone"
+
+
+def cwd_probe(ctx, trees):
+    if not trees:
+        return "none", "no worktree to look in"
+    cwds = ctx.probes.cwds()
+    if cwds is None:
+        return "unknown", "lsof could not be run, so the worktree is unverified"
+    own = ctx.own_pids()
+    for pid in sorted(cwds):
+        path = fold(cwds[pid])
+        for tree in trees:
+            base = fold(tree).rstrip("/")
+            if pid not in own and (path == base or path.startswith(base + "/")):
+                return "yes", "process %d is working in %s" % (pid, tree)
+    return "no", "no other process works in the worktree"
+
+
+def liveness(ctx, claim, item):
+    trees = worktree_dirs(ctx.q, item)
+    sess_state, sess_note = session_probe(ctx, claim)
+    cwd_state, cwd_note = cwd_probe(ctx, trees)
+    newest = newest_activity(ctx.q, claim, item, trees)
+    idle = time.time() - newest[0] if newest else None
+    reasons = [n for s, n in ((sess_state, sess_note), (cwd_state, cwd_note)) if s == "yes"]
+    if idle is not None and idle <= ctx.q.ttl * 60:
+        reasons.append("activity %s ago (%s)" % (fmt_idle(idle), newest[1]))
+    if reasons:
+        return Verdict("LIVE", reasons, idle)
+    unknown = [n for s, n in ((sess_state, sess_note), (cwd_state, cwd_note)) if s == "unknown"]
+    if unknown:
+        return Verdict("UNKNOWN", unknown, idle)
+    stale = [n for s, n in ((sess_state, sess_note), (cwd_state, cwd_note)) if s == "no"]
+    stale.append("idle %s (limit %d min)" % (fmt_idle(idle) if idle is not None else "forever",
+                                              ctx.q.ttl))
+    return Verdict("STALE", stale, idle)
+
+
+def held_message(ctx, claim, iid):
+    verdict = liveness(ctx, claim, ctx.items.get(iid))
+    text = "%s is held by %s (%s); %s: %s" % (iid, claim.holder, claim.kind, verdict.kind,
+                                              "; ".join(verdict.reasons))
+    if verdict.kind == "STALE":
+        text += "; take it over with `ws takeover %s`" % iid
+    return text, verdict
+
+
+# ---------------------------------------------------------------- mutation framework
+
+def check_board_guard(ctx):
+    if ctx.board.state == "none":
+        die(3, "BOARD.md has no generated region; run `ws adopt`")
+    if ctx.board.state == "link":
+        die(3, "BOARD.md is a symlink; ws will not write through it; replace it with a real file")
+    if ctx.board.state == "notfile":
+        die(3, "BOARD.md exists but is not a regular file; ws will not replace it; remove it")
+    if ctx.board.state == "bad":
+        die(3, "BOARD.md has repeated or misplaced region markers; fix them by hand "
+               "(`ws adopt` cannot repair this)")
+
+
+def warn_discard(ctx):
+    board = ctx.board
+    if board.span is None:
+        return
+    current = board.lines[board.span[0]:board.span[1] + 1]
+    expected = generate_region(ctx.items)
+    if current == expected:
+        return
+    gone = collections.Counter(current) - collections.Counter(expected)
+    lost = []
+    for line in current:
+        if gone.get(line, 0) > 0:
+            gone[line] -= 1
+            lost.append(line)
+    if not lost:
+        return
+    warn("BOARD.md differs from what the items generate; discarding these lines:")
+    for line in lost:
+        sys.stderr.write("  %s\n" % line)
+
+
+def add_board_step(ctx):
+    region = generate_region(ctx.items)
+    board = ctx.board
+    if board.state == "missing":
+        text = "# Board\n\n" + region_text(region)
+    else:
+        lines = list(board.lines)
+        lines[board.span[0]:board.span[1] + 1] = region
+        text = "\n".join(lines)
+    rows = len(region) - 4
+    if board.text is None or text != board.text:
+        ctx.step(2, "BOARD.md: regenerated (%d rows)" % rows,
+                 lambda: atomic_write(board.path, text))
+    elif ctx.board_mode == "report":
+        ctx.out.append("BOARD.md: up to date")
+
+
+def write_item(ctx, item):
+    ensure_dir(ctx.q.p("items"))
+    item.require_log_kept()
+    atomic_write(ctx.q.p("items", item.stem + ".md"), item.text(),
+                 exclusive=item.stem in ctx.created)
+
+
+def finish(ctx):
+    for stem, message in ctx.dirty.items():
+        item = ctx.items[stem]
+        ctx.step(1, message, lambda it=item: write_item(ctx, it))
+    if ctx.board_mode != "none":
+        add_board_step(ctx)
+    for _, message, fn in sorted(ctx.steps, key=lambda s: s[0]):
+        fn()
+        if message:
+            ctx.out.append(message)
+
+
+def emit(ctx):
+    if ctx.out:
+        sys.stdout.write("\n".join(ctx.out) + "\n")
+
+
+def run_mutation(args, action, ident=True, guard=True, board="write"):
+    queue = open_queue(args)
+    me = identity(args, required=bool(ident(args) if callable(ident) else ident))
+    with QueueLock(queue, True):
+        ctx = Ctx(queue, args, me)
+        ctx.require_safe_dirs()
+        ctx.board_mode = board
+        if guard:
+            check_board_guard(ctx)
+            warn_discard(ctx)
+        action(ctx)
+        finish(ctx)
+    emit(ctx)
+    return ctx.exit_code
+
+
+def run_read(args, action):
+    queue = open_queue(args)
+    with QueueLock(queue, False):
+        ctx = Ctx(queue, args, identity(args, required=False))
+        action(ctx)
+    emit(ctx)
+    return ctx.exit_code
+
+
+# ---------------------------------------------------------------- owner helpers
+
+def require_owner_if_claimed(ctx, iid):
+    claim = ctx.claims.get(iid)
+    if claim is not None and not owns(claim, ctx.me):
+        die(3, held_message(ctx, claim, iid)[0] + "; only the owner may change it")
+    return claim
+
+
+def require_not_bad_claim(ctx, iid):
+    if iid in ctx.badclaims:
+        die(3, "claims/%s is a symlink or not a directory; ws will not use it; remove it by hand" % iid)
+
+
+def refresh_step(ctx, claim):
+    """Heartbeat plus session rebinding for a claim the caller owns."""
+    claim.require_plain()
+    sess, tool = ctx.session(), ctx.tool()
+
+    def run():
+        doc = claim.doc
+        if doc is None or (sess is not None and doc.get("session") != sess):
+            kept = doc.get("session") if doc else None
+            tool_now = sess["name"] if sess else (doc.get("tool") if doc else tool)
+            write_session_doc(claim.path, ctx.me, tool_now or tool, sess or kept,
+                              doc.get("claimed_at") if doc else None)
+        if claim.owner_file is None:
+            atomic_write(os.path.join(claim.path, "owner.txt"), owner_line(ctx.me, tool) + "\n")
+        touch_heartbeat(claim.path)
+    ctx.step(0, None, run)
+
+
+def refresh_if_owner(ctx, iid):
+    claim = ctx.claims.get(iid)
+    if owns(claim, ctx.me):
+        refresh_step(ctx, claim)
+
+
+def warn_unlanded(ctx, item):
+    missing = [d for d in item.deps() if not landed(ctx, d)]
+    if missing:
+        warn("%s depends on %s, which has not landed" % (item.stem, ", ".join(missing)))
+
+
+def parse_ids(text):
+    return parse_list(text or "")
+
+
+def check_dep_ids(ctx, deps, self_id=None):
+    for dep in deps:
+        if not ID_RE.fullmatch(dep):
+            die(2, "invalid dependency id %r" % dep)
+        if dep == self_id:
+            die(2, "%s cannot depend on itself" % dep)
+        if dep not in ctx.items and dep not in ctx.archived:
+            die(2, "unknown dependency %s" % dep)
+
+
+# ---------------------------------------------------------------- commands: write
+
+def known_ids(ctx):
+    """Every item and archived id by its lower-case form: file systems on macOS ignore case."""
+    return {i.lower(): i for i in list(ctx.items) + list(ctx.archived)}
+
+
+def require_new_id(ctx, iid):
+    clash = known_ids(ctx).get(iid.lower())
+    if clash == iid:
+        die(3, "item %s already exists (items/ or archive/)" % iid)
+    if clash:
+        die(3, "item %s collides with the existing item %s: ids are compared without regard to "
+               "case because the file system may ignore it" % (iid, clash))
+
+
+def act_new(ctx):
+    a = ctx.args
+    if not ID_RE.fullmatch(a.id):
+        die(2, "invalid item id %r" % a.id)
+    deps = parse_ids(a.depends)
+    check_dep_ids(ctx, deps, a.id)
+    require_new_id(ctx, a.id)
+    title = one_line(a.title)
+    if not title:
+        die(2, "--title must not be empty")
+    fields = {"branch": a.branch, "plan": a.plan, "goal": read_arg(a.goal or ""),
+              "next": read_arg(a.next or ""), "acceptance": read_arg(a.acceptance or "")}
+    for key in ("branch", "plan"):
+        require_one_line("--" + key, fields[key])
+    text = item_template(a.id, title, a.state or "queued", deps, fields, ctx.me, a.message)
+    ctx.items[a.id] = Item(a.id, text)
+    ctx.created.add(a.id)
+    ctx.dirty[a.id] = "items/%s.md: created" % a.id
+
+
+def act_claim(ctx):
+    a = ctx.args
+    item = get_item(ctx, a.id)
+    if item.state() in FINISHED:
+        die(3, "%s is %s; a finished item cannot be claimed" % (a.id, item.state()))
+    if a.id in ctx.badclaims:
+        die(3, "claims/%s exists but is not a directory" % a.id)
+    claim = ctx.claims.get(a.id)
+    if claim is not None and not owns(claim, ctx.me):
+        die(3, held_message(ctx, claim, a.id)[0])
+    warn_unlanded(ctx, item)
+    if claim is None:
+        add_claim_step(ctx, a.id)
+        ctx.out.append("claims/%s: claimed by %s" % (a.id, ctx.me))
+    else:
+        refresh_step(ctx, claim)
+    repair_claimed_item(ctx, item, fresh=claim is None)
+
+
+def add_claim_step(ctx, iid, note=None):
+    sess, tool = ctx.session(), ctx.tool()
+    path = ctx.q.p("claims", iid)
+
+    def run():
+        ensure_dir(os.path.dirname(path))
+        try:
+            os.mkdir(path)
+        except FileExistsError:
+            die(3, "claims/%s appeared while claiming; run ws claim again to see who holds it" % iid)
+        write_claim_files(path, ctx.me, tool, sess, note)
+    ctx.step(0, None, run)
+
+
+def repair_claimed_item(ctx, item, fresh):
+    a = ctx.args
+    changed = []
+    if item.get("owner") != ctx.me:
+        changed.append("owner")
+    if item.state() not in STATES or item.state() == "queued":
+        changed.append("state")
+    if not changed and not a.next:
+        return
+    old = item.state()
+    if "owner" in changed:
+        item.set("owner", ctx.me)
+    if "state" in changed:
+        item.set("state", "claimed")
+    if a.next:
+        item.replace_next(read_arg(a.next))
+    if changed:
+        item.append_log(ctx.me, log_text("claimed" if fresh else "claimed (repaired)", a.message))
+    detail = "state %s -> claimed, " % (old or "?") if "state" in changed else ""
+    ctx.touch(item, "items/%s.md: %sowner %s" % (item.stem, detail, ctx.me))
+
+
+def act_heartbeat(ctx):
+    ctx.board_mode = "none"
+    wanted = ctx.args.ids or sorted(c for c, cl in ctx.claims.items() if owns(cl, ctx.me))
+    if not wanted:
+        ctx.out.append("no claims held by %s" % ctx.me)
+        return
+    for iid in wanted:
+        require_not_bad_claim(ctx, iid)
+        claim = ctx.claims.get(iid)
+        if claim is None:
+            die(3, "no claim on %s" % iid)
+        if not owns(claim, ctx.me):
+            die(3, "%s is held by %s, not %s" % (iid, claim.holder, ctx.me))
+    for iid in wanted:
+        refresh_step(ctx, ctx.claims[iid])
+        ctx.out.append("claims/%s: heartbeat" % iid)
+
+
+def act_state(ctx):
+    a = ctx.args
+    item = get_item(ctx, a.id, write=False)
+    if a.new_state not in STATES:
+        die(2, "unknown state %r; states: %s" % (a.new_state, ", ".join(STATES)))
+    require_parsed(item)
+    claim = require_owner_if_claimed(ctx, a.id)
+    new, old = a.new_state, item.state()
+    if new in ACTIVE and claim is None:
+        die(3, "%s needs a claim: claim it first with `ws claim %s`" % (new, a.id))
+    if new == "queued" and claim is not None:
+        die(3, "%s is claimed; use `ws release %s` to queue it" % (a.id, a.id))
+    if new == old:
+        if claim is not None:
+            refresh_step(ctx, claim)
+        if a.next:
+            warn("--next ignored because the state is unchanged; use `ws next`")
+        ctx.out.append("items/%s.md: already %s" % (a.id, new))
+        ctx.board_mode = "none"
+        return
+    release = claim is not None and new in FINISHED
+    item.set("state", new)
+    if a.next:
+        item.replace_next(read_arg(a.next))
+    base = "state %s -> %s" % (old or "?", new) + ("; released claim" if release else "")
+    item.append_log(ctx.me, log_text(base, a.message))
+    if release:
+        ctx.step(0, "claims/%s: released" % a.id, lambda: remove_claim(ctx.q.path, a.id))
+    elif claim is not None:
+        refresh_step(ctx, claim)
+    ctx.touch(item, "items/%s.md: %s" % (a.id, base))
+
+
+def parse_assignments(pairs):
+    out = collections.OrderedDict()
+    for pair in pairs:
+        match = re.match(r"^([A-Za-z_][\w-]*)=(.*)$", pair, re.S)
+        if not match:
+            die(2, "expected KEY=VALUE, got %r" % pair)
+        key, value = match.group(1), match.group(2).strip()
+        if key in ("id", "state", "updated"):
+            die(2, "%s cannot be changed with `ws set`" % key)
+        require_one_line(key, value)
+        out[key] = value
+    return out
+
+
+def act_set(ctx):
+    a = ctx.args
+    item = get_item(ctx, a.id, write=False)
+    changes = parse_assignments(a.pairs)
+    if "depends_on" in changes:
+        deps = parse_ids(changes["depends_on"])
+        check_dep_ids(ctx, deps, a.id)
+        changes["depends_on"] = fmt_list(deps)
+    require_parsed(item)
+    claim = require_owner_if_claimed(ctx, a.id)
+    if claim is not None and "owner" in changes:
+        die(3, "%s is claimed; use `ws handover` to change the owner" % a.id)
+    for key, value in changes.items():
+        item.set(key, value)
+    if claim is not None:
+        refresh_step(ctx, claim)
+    ctx.touch(item, "items/%s.md: set %s" % (a.id, ", ".join(changes)))
+
+
+def act_next(ctx):
+    a = ctx.args
+    item = get_item(ctx, a.id)
+    claim = require_owner_if_claimed(ctx, a.id)
+    item.replace_next(read_arg(a.text))
+    if claim is not None:
+        refresh_step(ctx, claim)
+    ctx.touch(item, "items/%s.md: next step replaced" % a.id)
+
+
+def act_log(ctx):
+    a = ctx.args
+    item = get_item(ctx, a.id)
+    text = read_arg(a.text)
+    if not one_line(text):
+        die(2, "the log text must not be empty")
+    item.append_log(ctx.me, text)
+    refresh_if_owner(ctx, a.id)
+    ctx.touch(item, "items/%s.md: log line added" % a.id)
+
+
+def act_handover(ctx):
+    a = ctx.args
+    item = get_item(ctx, a.id, write=False)
+    if not NAME_RE.fullmatch(a.to):
+        die(2, "invalid name %r for --to" % a.to)
+    if a.to == ctx.me:
+        die(2, "--to must differ from the caller")
+    if a.state in FINISHED:
+        die(2, "a handover cannot finish an item; finish it yourself with `ws state`")
+    if a.state and a.state not in STATES:
+        die(2, "unknown state %r; states: %s" % (a.state, ", ".join(STATES)))
+    require_parsed(item)
+    require_not_bad_claim(ctx, a.id)
+    claim = ctx.claims.get(a.id)
+    if not owns(claim, ctx.me):
+        die(3, "%s is not claimed by %s; only the owner can hand it over" % (a.id, ctx.me))
+    claim.require_plain()
+    if a.state == "queued":
+        die(3, "%s is claimed; use `ws release %s` to queue it" % (a.id, a.id))
+    old = item.state()
+    base = "handed over to %s" % a.to
+    if a.state and a.state != old:
+        item.set("state", a.state)
+        base += "; state %s -> %s" % (old or "?", a.state)
+    item.set("owner", a.to)
+    if a.next:
+        item.replace_next(read_arg(a.next))
+    item.append_log(ctx.me, log_text(base, a.message))
+    note = "handed over by %s" % ctx.me
+    ctx.step(0, "claims/%s: handed over to %s" % (a.id, a.to),
+             lambda: write_claim_files(claim.path, a.to, "unknown", None, note))
+    ctx.touch(item, "items/%s.md: %s" % (a.id, base))
+
+
+def release_allowed(ctx, a, claim, item):
+    """Returns (log suffix, is_owner); refuses when the caller may not release."""
+    if owns(claim, ctx.me):
+        return "released", True
+    if item is None:
+        return "released orphan claim of %s" % claim.holder, False
+    if item.state() in FINISHED:
+        return "released claim of %s (finished item)" % claim.holder, False
+    if not a.force:
+        verdict = liveness(ctx, claim, item)
+        if verdict.kind == "STALE":
+            return "released claim of %s (stale)" % claim.holder, False
+        die(3, "%s is held by %s (%s: %s); release needs --force --reason TEXT" % (
+            a.id, claim.holder, verdict.kind, "; ".join(verdict.reasons)))
+    return "released claim of %s (forced: %s)" % (claim.holder, a.reason), False
+
+
+def act_release(ctx):
+    a = ctx.args
+    if a.force and not a.reason:
+        die(2, "--force needs --reason TEXT")
+    if a.reason and not a.force:
+        die(2, "--reason only goes with --force")
+    if not ID_RE.fullmatch(a.id):
+        die(2, "invalid item id %r" % a.id)
+    require_not_bad_claim(ctx, a.id)
+    claim = ctx.claims.get(a.id)
+    item = ctx.items.get(a.id)
+    if claim is None:
+        if item is None:
+            die(2, "unknown item %s" % a.id)
+        ctx.out.append("no claim on %s; nothing to release" % a.id)
+        ctx.board_mode = "none"
+        return
+    if item is not None:
+        require_parsed(item)
+    text, _ = release_allowed(ctx, a, claim, item)
+    ctx.step(0, "claims/%s: released" % a.id, lambda: remove_claim(ctx.q.path, a.id))
+    if item is None:
+        return
+    reset = item.state() in ACTIVE or item.state() == "queued"
+    if item.state() in ACTIVE:
+        text += "; state %s -> queued" % item.state()
+        item.set("state", "queued")
+    if reset:
+        item.set("owner", "")
+    item.append_log(ctx.me, log_text(text, a.message))
+    ctx.touch(item, "items/%s.md: %s" % (a.id, text))
+
+
+def act_takeover(ctx):
+    a = ctx.args
+    if a.force and not a.reason:
+        die(2, "--force needs --reason TEXT")
+    if a.reason and not a.force:
+        die(2, "--reason only goes with --force")
+    item = get_item(ctx, a.id)
+    require_not_bad_claim(ctx, a.id)
+    claim = ctx.claims.get(a.id)
+    if claim is None:
+        die(3, "%s has no claim; use `ws claim %s`" % (a.id, a.id))
+    if owns(claim, ctx.me):
+        refresh_step(ctx, claim)
+        ctx.out.append("claims/%s: already yours" % a.id)
+        ctx.board_mode = "none"
+        return
+    message, verdict = held_message(ctx, claim, a.id)
+    if a.force:
+        how = "forced: %s; overrode %s" % (a.reason, verdict.kind)
+    elif verdict.kind == "STALE":
+        how = "stale: %s" % "; ".join(verdict.reasons)
+    else:
+        die(3, message)
+    claim.require_plain()
+    prev = claim.holder
+    note = "taken over from %s" % prev
+    sess, tool = ctx.session(), ctx.tool()
+    ctx.step(0, "claims/%s: taken over from %s" % (a.id, prev),
+             lambda: write_claim_files(claim.path, ctx.me, tool, sess, note))
+    item.set("owner", ctx.me)
+    item.append_log(ctx.me, log_text("took over from %s (%s)" % (prev, how), a.message))
+    ctx.touch(item, "items/%s.md: owner %s" % (a.id, ctx.me))
+
+
+def act_board(ctx):
+    ctx.board_mode = "report"
+
+
+def act_archive(ctx):
+    ids = ctx.args.ids
+    for iid in ids:
+        item = get_item(ctx, iid)
+        if item.state() not in FINISHED:
+            die(3, "%s is %s; only finished items (%s) can be archived" % (
+                iid, item.state() or "?", ", ".join(FINISHED)))
+        if iid in ctx.claims or iid in ctx.badclaims:
+            die(3, "%s is still claimed; release the claim first" % iid)
+        if os.path.lexists(ctx.q.p("archive", iid + ".md")) or any(
+                a.lower() == iid.lower() for a in ctx.archived):
+            die(3, "archive/%s.md already exists" % iid)
+    if len(set(ids)) != len(ids):
+        die(2, "an id is listed twice")
+    for iid in ids:
+        item = ctx.items.pop(iid)
+        item.append_log(ctx.me, "archived")
+        ctx.archived.add(iid)
+        ctx.step(1, "items/%s.md: archived to archive/%s.md" % (iid, iid),
+                 lambda it=item: move_to_archive(ctx, it))
+
+
+def move_to_archive(ctx, item):
+    write_item(ctx, item)
+    ensure_dir(ctx.q.p("archive"))
+    target = ctx.q.p("archive", item.stem + ".md")
+    if os.path.lexists(target):
+        die(3, "archive/%s.md already exists" % item.stem)
+    os.rename(ctx.q.p("items", item.stem + ".md"), target)
+
+
+# ---------------------------------------------------------------- commands: read
+
+def sorted_items(ctx):
+    return sorted(ctx.items.values(), key=lambda it: (rank(it), it.stem))
+
+
+def act_ready(ctx):
+    rows, notes = [], []
+    for item in sorted_items(ctx):
+        if not item.parsed or item.state() != "queued" or item.stem in ctx.claims:
+            continue
+        blockers = [d for d in item.deps() if not landed(ctx, d)]
+        for dep in blockers:
+            if dep not in ctx.items and dep not in ctx.archived:
+                notes.append("note: %s depends on unknown id %s" % (item.stem, dep))
+        if not blockers:
+            rows.append("%s  %s" % (item.stem, item.get("title")))
+    ctx.out.extend(rows or ["nothing ready"])
+    ctx.out.extend(notes)
+
+
+def claim_summary(ctx, item):
+    claim = ctx.claims.get(item.stem)
+    if claim is None:
+        return "-", "-"
+    verdict = liveness(ctx, claim, item)
+    return {"LIVE": "live", "STALE": "STALE", "UNKNOWN": "unknown"}[verdict.kind], fmt_idle(verdict.idle)
+
+
+def act_list(ctx):
+    a = ctx.args
+    wanted = [s for s in (a.state or "").split(",") if s]
+    for state in wanted:
+        if state not in STATES:
+            die(2, "unknown state %r; states: %s" % (state, ", ".join(STATES)))
+    rows = []
+    for item in sorted_items(ctx):
+        state = item.state() if item.parsed else "invalid"
+        if wanted and state not in wanted:
+            continue
+        if not wanted and state in FINISHED and not a.all:
+            continue
+        if a.owner and item.get("owner") != a.owner:
+            continue
+        live, idle = claim_summary(ctx, item) if item.parsed else ("-", "-")
+        title = item.get("title") if item.parsed else INVALID_TITLE
+        rows.append([item.stem, state, item.get("owner") or "-", live, idle,
+                     item.get("updated") or "-", title])
+    ctx.out.append("queue: %s" % ctx.q.path)
+    widths = [max(len(r[i]) for r in rows) for i in range(6)] if rows else []
+    for row in rows:
+        ctx.out.append("  ".join(row[i].ljust(widths[i]) for i in range(6)) + "  " + row[6])
+
+
+def show_claim(ctx, item, iid):
+    claim = ctx.claims.get(iid)
+    if claim is None:
+        ctx.out.append("claim: none")
+        return
+    verdict = liveness(ctx, claim, item)
+    sess = claim.session()
+    ctx.out.append("claim: held by %s (%s, tool %s) since %s" % (
+        claim.holder, claim.kind, claim.tool(), claim.since()))
+    ctx.out.append("  session: %s" % ("pid %s" % sess["pid"] if sess else "none recorded"))
+    ctx.out.append("  verdict: %s, idle %s" % (verdict.kind, fmt_idle(verdict.idle)))
+    ctx.out.extend("  reason: %s" % r for r in verdict.reasons)
+
+
+def act_show(ctx):
+    iid = ctx.args.id
+    if not ID_RE.fullmatch(iid):
+        die(2, "invalid item id %r" % iid)
+    item = ctx.items.get(iid)
+    where = "items/%s.md" % iid
+    if item is None and is_regular(ctx.q.p("archive", iid + ".md")):
+        item = Item(iid, read_text(ctx.q.p("archive", iid + ".md")))
+        where = "archive/%s.md (archived)" % iid
+    if item is None:
+        die(2, "unknown item %s" % iid)
+    ctx.out.append("item: %s" % where)
+    if item.status != "ok":
+        ctx.out.append("invalid: %s" % item.err)
+        show_claim(ctx, None, iid)
+        return
+    ctx.out.extend(("%s: %s" % (k, v)).rstrip() for k, v in item.fm.items())
+    show_claim(ctx, item, iid)
+    for dep in item.deps():
+        found = ctx.items.get(dep)
+        state = found.state() if found else ("archived" if dep in ctx.archived else "unknown")
+        ctx.out.append("depends on %s: %s" % (dep, state))
+    ctx.out.append("next step: %s" % (item.next_text() or "-"))
+    sec = item.section("log")
+    lines = [ln for ln in item.lines[sec[0] + 1:sec[1]] if ln.strip()] if sec else []
+    ctx.out.append("log (last 5):")
+    ctx.out.extend("  " + ln for ln in lines[-5:])
+
+
+# ---------------------------------------------------------------- check
+
+def find_cycles(items):
+    graph = {i.stem: [d for d in i.deps() if d in items] for i in items.values() if i.parsed}
+    cycles, state = [], {}
+
+    def visit(node, path):
+        state[node] = 1
+        for dep in graph.get(node, []):
+            if state.get(dep) == 1:
+                cycles.append(path[path.index(dep):] if dep in path else [dep])
+            elif dep not in state:
+                visit(dep, path + [dep])
+        state[node] = 2
+    for node in sorted(graph):
+        if node not in state:
+            visit(node, [node])
+    seen, unique = set(), []
+    for cyc in cycles:
+        key = frozenset(cyc)
+        if key not in seen:
+            seen.add(key)
+            unique.append(sorted(cyc))
+    return unique
+
+
+def check_items(ctx, found):
+    for sub in ctx.baddirs:
+        found.append("%s/: is a symlink or not a directory; replace it with a real folder" % sub)
+    for item in sorted_items(ctx):
+        path = "items/%s.md" % item.stem
+        if item.link:
+            found.append("%s: is a symlink; replace it with the real file" % path)
+            continue
+        if item.status == "nofm":
+            found.append("%s: no front matter; run `ws adopt`" % path)
+            continue
+        if item.status == "bad":
+            found.append("%s: front matter does not parse (%s); fix the file by hand" % (path, item.err))
+            continue
+        if not item.valid_stem:
+            found.append("%s: file name is not a valid id; rename it" % path)
+        elif item.get("id") != item.stem:
+            found.append("%s: id %r differs from the file name; fix it by hand" % (path, item.get("id")))
+        if item.state() not in STATES:
+            found.append("%s: unknown state %r; run `ws state %s STATE`" % (path, item.state(), item.stem))
+        for dep in item.deps():
+            if dep not in ctx.items and dep not in ctx.archived:
+                found.append("%s: depends on unknown id %s; run `ws set %s depends_on=...`" % (
+                    path, dep, item.stem))
+    for cyc in find_cycles(ctx.items):
+        found.append("items/%s.md: dependency cycle %s; run `ws set %s depends_on=...`" % (
+            cyc[0], " -> ".join(cyc), cyc[0]))
+
+
+def check_board(ctx, found):
+    board = ctx.board
+    if board.state == "link":
+        found.append("BOARD.md: is a symlink; replace it with a real file")
+    elif board.state == "notfile":
+        found.append("BOARD.md: exists but is not a regular file; remove it")
+    elif board.state in ("none", "bad"):
+        found.append("BOARD.md: no single generated region; run `ws adopt`")
+    elif board.state == "missing":
+        found.append("BOARD.md: missing; run `ws board`")
+    elif board.lines[board.span[0]:board.span[1] + 1] != generate_region(ctx.items):
+        found.append("BOARD.md: hand-edited or stale; run `ws board`")
+
+
+def check_claims(ctx, found, notes):
+    for name in ctx.badclaims:
+        found.append("claims/%s: not a directory (or a symlink); remove it by hand" % name)
+    for iid, claim in sorted(ctx.claims.items()):
+        item = ctx.items.get(iid)
+        path = "claims/%s" % iid
+        for name in claim.unsafe:
+            found.append("%s/%s: is a symlink or not a regular file; remove it by hand" % (path, name))
+        if item is None:
+            found.append("%s: claim with no item file; run `ws release %s`" % (path, iid))
+            continue
+        if item.parsed and item.state() in FINISHED:
+            found.append("%s: claim on a finished item; run `ws release %s`" % (path, iid))
+        if item.parsed and item.state() == "queued":
+            found.append("%s: queued item has a claim; run `ws release %s` or `ws state`" % (path, iid))
+        if claim.doc and item.parsed and claim.name != item.get("owner"):
+            found.append("%s: claim owner %s differs from the item owner %r; run `ws handover %s`" % (
+                path, claim.name, item.get("owner"), iid))
+        if claim.owner_file is None:
+            notes.append("note: %s is hand-made and has no owner file" % path)
+        verdict = liveness(ctx, claim, item)
+        if verdict.kind == "STALE":
+            found.append("%s: stale claim (%s); may be taken over: `ws takeover %s`" % (
+                path, "; ".join(verdict.reasons), iid))
+        elif verdict.kind == "UNKNOWN":
+            notes.append("note: %s liveness unknown: %s" % (path, "; ".join(verdict.reasons)))
+    for item in ctx.items.values():
+        if item.parsed and item.state() in ACTIVE and item.stem not in ctx.claims:
+            found.append("items/%s.md: %s item with no claim; run `ws claim %s` or `ws release`" % (
+                item.stem, item.state(), item.stem))
+
+
+def leftover_tmp(ctx):
+    names = []
+    for sub in ("", "items", "claims", "archive"):
+        base = ctx.q.p(sub) if sub else ctx.q.path
+        if is_real_dir(base):
+            names.extend(os.path.join(sub, n) for n in sorted(os.listdir(base))
+                         if n.startswith(".") and n.endswith(".tmp"))
+    return names
+
+
+def act_check(ctx):
+    found, notes = [], []
+    check_items(ctx, found)
+    check_board(ctx, found)
+    check_claims(ctx, found, notes)
+    done = sorted(i.stem for i in ctx.items.values() if i.parsed and i.state() in FINISHED
+                  and i.stem not in ctx.claims)
+    if done:
+        notes.append("note: %d finished item(s) can be archived: %s" % (len(done), ", ".join(done)))
+    if ctx.q.unknown_keys:
+        notes.append("note: unknown key(s) in ws.json: %s" % ", ".join(ctx.q.unknown_keys))
+    if leftover_tmp(ctx):
+        notes.append("note: leftover temp files: %s" % ", ".join(leftover_tmp(ctx)))
+    ctx.out.extend(found + notes)
+    if found:
+        ctx.out.append("%d problem(s) found" % len(found))
+        ctx.exit_code = 1
+    else:
+        ctx.out.append("Queue consistent: %d items, %d claims" % (
+            len(ctx.items), len(ctx.claims) + len(ctx.badclaims)))
+
+
+# ---------------------------------------------------------------- init, where
+
+def cmd_where(args):
+    path, _ = discover_queue(args)
+    if not os.path.isdir(path):
+        die(2, "no queue at %s; run `ws init`" % path)
+    load_config(path)
+    sys.stdout.write(path + "\n")
+    return 0
+
+
+def make_path(path, out, label, text=None):
+    if os.path.lexists(path):
+        return
+    if text is None:
+        os.makedirs(path)
+    else:
+        with open(path, "x", encoding="utf-8") as handle:
+            handle.write(text)
+    out.append("%s: created" % label)
+
+
+def ensure_exclude(path, out):
+    main = os.path.dirname(path)
+    ignored = run_git(["check-ignore", "-q", ".workstreams"], main)
+    if ignored is None or ignored.returncode != 1:
+        return
+    exclude = os.path.join(git_common_dir(main), "info", "exclude")
+    old = read_text(exclude) if os.path.isfile(exclude) else ""
+    os.makedirs(os.path.dirname(exclude), exist_ok=True)
+    sep = "" if not old or old.endswith("\n") else "\n"
+    atomic_write(exclude, old + sep + "/.workstreams/\n", strict=False)
+    out.append("%s: added /.workstreams/" % exclude)
+
+
+def cmd_init(args):
+    path, default = discover_queue(args)
+    if os.path.exists(path) and not os.path.isdir(path):
+        die(2, "%s exists and is not a directory" % path)
+    out = []
+    make_path(path, out, path)
+    for sub in ("items", "claims", "archive", "artifacts"):
+        make_path(os.path.join(path, sub), out, sub + "/")
+    board = os.path.join(path, "BOARD.md")
+    make_path(board, out, "BOARD.md", "# Board\n\n" + region_text(generate_region({})))
+    if BoardFile(path).state in ("none", "bad"):
+        out.append("BOARD.md: left alone, it has no generated region; run `ws adopt`")
+    make_path(os.path.join(path, "README.md"), out, "README.md", README)
+    if default:
+        ensure_exclude(path, out)
+    sys.stdout.write("\n".join(out or ["already initialised"]) + "\n")
+    return 0
+
+
+# ---------------------------------------------------------------- adopt
+
+def split_row(line):
+    text = line.strip()
+    text = text[1:] if text.startswith("|") else text
+    text = text[:-1] if text.endswith("|") and not text.endswith("\\|") else text
+    return [c.strip().replace("\\|", "|") for c in re.split(r"(?<!\\)\|", text)]
+
+
+def is_separator(line):
+    return line.startswith("|") and all(re.fullmatch(r":?-+:?", c) for c in split_row(line))
+
+
+def column_map(header):
+    cols = {}
+    for i, raw in enumerate(header):
+        name = raw.lower().strip()
+        key = None
+        if name in ("id", "item"):
+            key = "id"
+        elif name in ("workstream", "title"):
+            key = "title"
+        elif name in ("state", "owner"):
+            key = name
+        elif name.startswith("depends"):
+            key = "deps"
+        elif "next" in name:
+            key = "next"
+        if key:
+            cols.setdefault(key, i)
+    return cols
+
+
+def clean_id(text):
+    match = re.match(r"^\[([^\]]*)\]\(.*\)$", text) or re.match(r"^`([^`]*)`$", text)
+    return (match.group(1) if match else text).strip()
+
+
+def legacy_table(lines):
+    """The first table with an id column: (first line, last line, rows) or None."""
+    i = 0
+    while i + 1 < len(lines):
+        if lines[i].startswith("|") and is_separator(lines[i + 1]) and not is_separator(lines[i]):
+            end = i + 2
+            while end < len(lines) and lines[end].startswith("|"):
+                end += 1
+            cols = column_map(split_row(lines[i]))
+            if "id" in cols:
+                rows = [row_dict(split_row(ln), cols) for ln in lines[i + 2:end]]
+                return i, end - 1, rows
+            i = end
+        else:
+            i += 1
+    return None
+
+
+def row_dict(cells, cols):
+    def pick(key):
+        idx = cols.get(key)
+        return cells[idx] if idx is not None and idx < len(cells) else ""
+    return {"id": clean_id(pick("id")), "title": pick("title"), "state": pick("state"),
+            "owner": pick("owner"), "deps": pick("deps"), "next": pick("next")}
+
+
+def state_from_cell(text):
+    words = text.split()
+    word = re.sub(r"[^a-z0-9_-]", "", words[0].lower()) if words else ""
+    return word if word in STATES else None
+
+
+def heading_title(item):
+    fence = None
+    for line in item.lines:
+        match = FENCE_RE.match(line)
+        if match:
+            fence = None if fence == match.group(1)[0] else (fence or match.group(1)[0])
+        elif fence is None and line.startswith("# ") and line[2:].strip():
+            return one_line(line[2:])
+    return None
+
+
+def row_deps(text, known):
+    """(ids, prose): the real ids a Depends cell names, or prose when any word is not an id."""
+    if not norm(text):
+        return None, False
+    tokens = parse_list(text)
+    real = [known.get(t.lower()) for t in tokens]
+    if tokens and all(real):
+        return real, False
+    return None, True
+
+
+def flat(text, limit=SHOWN_LIMIT):
+    """One line for the report: newlines shown as \\n, long text cut."""
+    text = str(text).replace("\r", "\\r").replace("\n", "\\n")
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def only_state_word(text, state):
+    words = text.split()
+    return len(words) == 1 or not state
+
+
+class Adopt(object):
+    """Plans the import of a hand-kept queue; the same plan feeds the dry run and --apply."""
+
+    def __init__(self, ctx):
+        self.ctx = ctx
+        a = ctx.args
+        self.prefer = a.prefer
+        self.take = self._pairs(a.take or [], ("item", "board"), "--take")
+        self.state = self._pairs(a.state or [], STATES, "--state")
+        self.report, self.blocking = [], 0
+        self.writes = []    # (stem, new Item or None for unchanged, original Item or None)
+        self.table = None
+        if ctx.board.state == "none":
+            self.table = legacy_table(ctx.board.lines)
+        self.rows = {}
+        self._index_rows()
+        self.known = {i.lower(): i for i in list(ctx.items) + list(ctx.archived) + list(self.rows)
+                      if ID_RE.fullmatch(i)}
+
+    def _pairs(self, pairs, allowed, flag):
+        out = {}
+        for pair in pairs:
+            iid, _, value = pair.partition("=")
+            if not iid or value not in allowed:
+                die(2, "%s expects ID=%s, got %r" % (flag, "|".join(allowed), pair))
+            out[iid] = value
+        return out
+
+    def _index_rows(self):
+        rows = self.table[2] if self.table else []
+        items = {i.lower(): i for i in self.ctx.items}
+        archived = {i.lower(): i for i in self.ctx.archived}
+        seen = set()
+        for row in rows:
+            rid = row["id"]
+            if not rid:
+                continue
+            if not ID_RE.fullmatch(rid):
+                self.add("INVALID", "%s  board row ignored: not a valid id" % rid)
+            elif rid.lower() in seen:
+                self.add("INVALID", "%s  duplicate board row ignored" % rid)
+            elif archived.get(rid.lower(), rid) != rid:
+                self.add("INVALID", "%s  board row collides with the archived item %s (ids ignore "
+                         "case); rename the row" % (rid, archived[rid.lower()]), True)
+            else:
+                seen.add(rid.lower())
+                if items.get(rid.lower(), rid) != rid:
+                    self.add("NOTE", "%s  board row matched to the item %s (ids ignore case)" % (
+                        rid, items[rid.lower()]))
+                    row["id"] = items[rid.lower()]
+                self.rows[row["id"]] = row
+
+    def add(self, heading, text, blocking=False):
+        self.report.append("%-22s%s" % (heading, text))
+        self.blocking += 1 if blocking else 0
+
+    def run(self):
+        known = set(self.ctx.items) | set(self.rows)
+        for iid in list(self.take) + list(self.state):
+            if iid not in known:
+                die(2, "unknown item %s in --take or --state" % iid)
+        for iid in sorted(known):
+            self.one(iid)
+        self.board_part()
+
+    def one(self, iid):
+        item, row = self.ctx.items.get(iid), self.rows.get(iid)
+        if item is None:
+            return self.stub(iid, row)
+        if not item.valid_stem:
+            return self.add("INVALID", "%s  not a valid id; rename the file" % iid, True)
+        if item.status == "bad":
+            return self.add("INVALID", "%s  %s; fix the file by hand" % (iid, item.err), True)
+        if item.status == "nofm":
+            return self.bare(item, row)
+        if row:
+            self.compare(item, row)
+        else:
+            new = Item(iid, item.text())
+            if self.check_state(item, new):
+                self.writes.append((iid, new, item))
+
+    def deps_for(self, iid, row):
+        ids, prose = row_deps(row["deps"], self.known) if row else (None, False)
+        if prose:
+            self.add("NOTE", '%s  board "Depends on" cell "%s" is prose, not item ids; not imported' % (
+                iid, flat(row["deps"])))
+        return ids
+
+    def board_state(self, iid, row):
+        if iid in self.state:
+            return self.state[iid]
+        return state_from_cell(row["state"]) if row else None
+
+    def next_import(self, row, state):
+        if not row:
+            return ""
+        parts = []
+        if state and not only_state_word(row["state"], state):
+            parts.append(" ".join(row["state"].split()))
+        if norm(row["next"]):
+            parts.append(row["next"])
+        return " — ".join(parts)
+
+    def bare(self, item, row):
+        iid = item.stem
+        state = self.board_state(iid, row)
+        owner = row["owner"] if row and norm(row["owner"]) else ""
+        title = heading_title(item) or (row["title"] if row and row["title"] else iid)
+        deps = self.deps_for(iid, row)
+        mtime = os.stat(self.ctx.q.p("items", iid + ".md"))
+        head = ["---", "id: " + iid, "title: " + title, "state: " + (state or ""), "owner: " + owner]
+        if deps:
+            head.append("depends_on: " + fmt_list(deps))
+        head += ["updated: " + stamp(mtime.st_mtime), "---"]
+        new = Item(iid, "\n".join(head) + "\n" + item.text())
+        self.add("ADD FRONT MATTER", '%s  state=%s  owner="%s"  title="%s"%s' % (
+            iid, state or "?", owner, title, "" if state else "  needs --state %s=STATE" % iid),
+            blocking=state is None)
+        if row is None:
+            self.add("NO BOARD ROW", "%s  %s" % (iid, "state=%s (from --state)" % state if state
+                                                  else "needs --state %s=STATE" % iid))
+        text = self.next_import(row, state)
+        if text and new.section("next step") is None:
+            new.replace_next(text)
+            self.add("IMPORT NEXT STEP", iid)
+        self.writes.append((iid, new, item))
+
+    def stub(self, iid, row):
+        state = self.board_state(iid, row)
+        deps = self.deps_for(iid, row) or []
+        head = ["---", "id: " + iid, "title: " + (row["title"] or iid), "state: " + (state or ""),
+                "owner: " + (row["owner"] if norm(row["owner"]) else ""),
+                "depends_on: " + fmt_list(deps), "updated: " + stamp(), "---"]
+        new = Item(iid, "\n".join(head) + "\n## Goal\n## Next step\n## Log\n")
+        text = self.next_import(row, state)
+        if text:
+            new.replace_next(text)
+        who = self.ctx.me or "ws"
+        new.append_log(who, "adopted from board: item created from the board row")
+        self.add("CREATE ITEM", "%s  (board row without an item file)  state=%s%s" % (
+            iid, state or "?", "" if state else "  needs --state %s=STATE" % iid),
+            blocking=state is None)
+        self.writes.append((iid, new, None))
+
+    def diffs(self, item, row):
+        iid, found = item.stem, []
+        bstate = self.board_state(iid, row) or " ".join(row["state"].split())
+        if norm(bstate) and norm(bstate) != norm(item.state()):
+            found.append(("state", item.state(), bstate))
+        if norm(row["owner"]) and norm(row["owner"]) != norm(item.get("owner")):
+            found.append(("owner", item.get("owner"), row["owner"]))
+        bdeps = self.deps_for(iid, row)
+        if bdeps and set(bdeps) != set(item.deps()):
+            found.append(("depends", ", ".join(item.deps()), ", ".join(bdeps)))
+        own = item.next_text()
+        if norm(row["next"]) and own:
+            if norm(row["next"]) not in (norm(own), norm(cut_cell(" ".join(own.split())))):
+                found.append(("next step", own, row["next"]))
+        return found
+
+    def import_next(self, new, row):
+        if new.next_text():
+            return False
+        text = self.next_import(row, self.board_state(new.stem, row))
+        if not text:
+            return False
+        new.replace_next(text)
+        self.add("IMPORT NEXT STEP", new.stem)
+        return True
+
+    def resolve(self, iid, field, mine, theirs):
+        """Returns (text for the report, blocking, board wins)."""
+        choice = self.take.get(iid) or self.prefer
+        if choice is None:
+            return "needs --take %s=item|board" % iid, True, False
+        if field == "state" and iid in self.state and mine not in STATES:
+            return "-> keep --state", False, True
+        if choice == "board" and field == "state" and theirs not in STATES:
+            return "needs --state %s=STATE" % iid, True, False
+        return "-> keep %s" % (self.source(iid, field) if choice == "board" else choice), \
+            False, choice == "board"
+
+    def source(self, iid, field):
+        """Where the board side of a disagreement came from: the board, or --state for a state."""
+        return "--state" if field == "state" and iid in self.state else "board"
+
+    def compare(self, item, row):
+        iid = item.stem
+        new = Item(iid, item.text())
+        changed = self.import_next(new, row)
+        wins = []
+        for field, mine, theirs in self.diffs(item, row):
+            how, blocking, wins_here = self.resolve(iid, field, mine, theirs)
+            self.add("DISAGREE", '%s  %s: item "%s" / %s "%s"  %s' % (
+                iid, field, flat(mine), self.source(iid, field), flat(theirs), how),
+                blocking=blocking)
+            if wins_here:
+                wins.append((field, mine, theirs))
+        if wins:
+            self.apply_board_wins(new, wins)
+        fixed = self.check_state(item, new)
+        if wins or changed or fixed:
+            self.writes.append((iid, new, item))
+
+    def check_state(self, item, new):
+        """A state outside the vocabulary blocks, unless --state names the fix; True if applied."""
+        iid = item.stem
+        if new.state() in STATES:
+            return False
+        if iid not in self.state:
+            self.add("UNKNOWN STATE", '%s  state "%s" is not a known state; pass --state %s=STATE' % (
+                iid, flat(new.state()), iid), blocking=True)
+            return False
+        old = new.state()
+        new.set("state", self.state[iid])
+        new.append_log(self.ctx.me or "ws", "adopted: state %s -> %s (--state)" % (
+            old or "?", self.state[iid]))
+        new.set("updated", stamp())
+        return True
+
+    def apply_board_wins(self, new, wins):
+        parts = []
+        for field, mine, theirs in wins:
+            if field == "state":
+                new.set("state", theirs)
+                parts.append("state %s -> %s" % (mine or "?", theirs)
+                             + (" (--state)" if self.source(new.stem, field) == "--state" else ""))
+            elif field == "owner":
+                new.set("owner", theirs)
+                parts.append("owner %s -> %s" % (mine or "?", theirs))
+            elif field == "depends":
+                new.set("depends_on", fmt_list(parse_list(theirs)))
+                parts.append("depends_on [%s] -> [%s]" % (mine, theirs))
+            else:
+                new.replace_next(theirs)
+                parts.append("next step replaced")
+        only_state = [f for f, _, _ in wins] == ["state"] and self.source(new.stem, "state") == "--state"
+        new.append_log(self.ctx.me or "ws", ("adopted: " if only_state else "adopted from board: ")
+                       + "; ".join(parts))
+        new.set("updated", stamp())
+
+    def board_part(self):
+        board = self.ctx.board
+        if board.state == "link":
+            self.add("INVALID", "BOARD.md  is a symlink; replace it with a real file", True)
+        elif board.state == "bad":
+            self.add("INVALID", "BOARD.md  repeated or misplaced region markers; fix them by hand", True)
+        elif board.state == "none":
+            if self.table:
+                span = "lines %d-%d become" % (self.table[0] + 1, self.table[1] + 1)
+            else:
+                span = "no table found; the generated region is appended as"
+            self.add("BOARD.md", "%s the generated region; a copy goes to adopt-backup-<stamp>/" % span)
+
+
+def backup_dir(qpath):
+    base = os.path.join(qpath, "adopt-backup-" + time.strftime("%Y%m%d-%H%M%S"))
+    path, n = base, 1
+    while os.path.lexists(path):
+        n += 1
+        path = "%s-%d" % (base, n)
+    return path
+
+
+def apply_adopt(ctx, plan):
+    final = dict(ctx.items)
+    for stem, new, _ in plan.writes:
+        final[stem] = new
+    board = ctx.board
+    lines = list(board.lines)
+    region = generate_region(final)
+    if board.state == "none":
+        if plan.table:
+            lines[plan.table[0]:plan.table[1] + 1] = region
+        else:
+            lines = lines + ([""] if lines and lines[-1].strip() else []) + region + [""]
+    for _, new, old in plan.writes:
+        if old is not None:
+            new.require_log_kept(old.base_log)
+    backup = backup_dir(ctx.q.path)
+    ctx.step(0, "%s: backup written" % os.path.basename(backup),
+             lambda: make_backup(ctx, backup, plan))
+    for stem, new, old in plan.writes:
+        ctx.step(1, "items/%s.md: %s" % (stem, "created" if old is None else "adopted"),
+                 lambda s=stem, n=new, o=old: write_adopted(ctx, s, n, o))
+    if board.state == "none":
+        ctx.step(2, "BOARD.md: generated region installed (%d rows)" % (len(region) - 4),
+                 lambda: atomic_write(board.path, "\n".join(lines)))
+
+
+def make_backup(ctx, backup, plan):
+    os.makedirs(os.path.join(backup, "items"))
+    if is_regular(ctx.board.path) and ctx.board.state == "none":
+        shutil.copy2(ctx.board.path, os.path.join(backup, "BOARD.md"))
+    for stem, _, _ in plan.writes:
+        source = ctx.q.p("items", stem + ".md")
+        if is_regular(source):
+            shutil.copy2(source, os.path.join(backup, "items", stem + ".md"))
+
+
+def write_adopted(ctx, stem, new, old):
+    path = ctx.q.p("items", stem + ".md")
+    before = os.stat(path) if old is not None else None
+    ensure_dir(ctx.q.p("items"))
+    atomic_write(path, new.text(), exclusive=old is None)
+    if before is not None:
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+
+def act_adopt(ctx):
+    plan = Adopt(ctx)
+    plan.run()
+    apply = ctx.args.apply
+    if not plan.report:
+        ctx.out.append("nothing to adopt")
+        ctx.board_mode = "none"
+        return
+    ctx.board_mode = "none"
+    head = "ws adopt%s: %s" % ("" if apply else " (dry run)", ctx.q.path)
+    ctx.out.extend([head] + plan.report + ["blocking: %d" % plan.blocking])
+    if apply and plan.blocking:
+        sys.stdout.write("\n".join(ctx.out) + "\n")
+        die(3, "--apply refused: %d blocking item(s); nothing was written" % plan.blocking)
+    if not apply:
+        ctx.exit_code = 1 if plan.blocking else 0
+        return
+    apply_adopt(ctx, plan)
+
+
+# ---------------------------------------------------------------- command line
+
+def add_common(parser, suppress):
+    default = argparse.SUPPRESS if suppress else None
+    parser.add_argument("--queue", metavar="DIR", default=default,
+                        help="the .workstreams directory (default: $WS_QUEUE, else the main checkout's)")
+    parser.add_argument("--as", dest="as_name", metavar="NAME", default=default,
+                        help="who you are (default: $WS_AGENT)")
+
+
+def add_text(parser, *flags):
+    if "m" in flags:
+        parser.add_argument("-m", "--message", metavar="TEXT", help="detail for the log line")
+    if "next" in flags:
+        parser.add_argument("--next", metavar="TEXT", help="replace the Next step (- reads stdin)")
+
+
+def setup_new(p):
+    p.add_argument("id")
+    p.add_argument("--title", required=True)
+    p.add_argument("--state", choices=OPEN_STATES)
+    p.add_argument("--depends", metavar="ID[,ID...]")
+    for flag in ("plan", "branch", "goal", "acceptance"):
+        p.add_argument("--" + flag, metavar="TEXT")
+    add_text(p, "m", "next")
+
+
+def setup_claim(p):
+    p.add_argument("id")
+    add_text(p, "m", "next")
+
+
+def setup_heartbeat(p):
+    p.add_argument("ids", nargs="*", metavar="ID")
+
+
+def setup_state(p):
+    p.add_argument("id")
+    p.add_argument("new_state", metavar="STATE")
+    add_text(p, "m", "next")
+
+
+def setup_set(p):
+    p.add_argument("id")
+    p.add_argument("pairs", nargs="+", metavar="KEY=VALUE")
+
+
+def setup_next(p):
+    p.add_argument("id")
+    p.add_argument("text", metavar="TEXT")
+
+
+def setup_handover(p):
+    p.add_argument("id")
+    p.add_argument("--to", required=True, metavar="NAME")
+    p.add_argument("--state", metavar="STATE")
+    add_text(p, "m", "next")
+
+
+def setup_force(p):
+    p.add_argument("id")
+    p.add_argument("--force", action="store_true", help="act without the usual proof")
+    p.add_argument("--reason", metavar="TEXT", help="why; required with --force")
+    add_text(p, "m")
+
+
+def setup_list(p):
+    p.add_argument("--all", action="store_true", help="include finished items")
+    p.add_argument("--state", metavar="S[,S...]")
+    p.add_argument("--owner", metavar="NAME")
+
+
+def setup_ids(p):
+    p.add_argument("ids", nargs="+", metavar="ID")
+
+
+def setup_adopt(p):
+    p.add_argument("--apply", action="store_true", help="write; without it, only report")
+    p.add_argument("--prefer", choices=("item", "board"), help="resolve every disagreement")
+    p.add_argument("--take", action="append", metavar="ID=item|board")
+    p.add_argument("--state", action="append", metavar="ID=STATE")
+
+
+
+
+def setup_id(p):
+    p.add_argument("id")
+
+
+Command = collections.namedtuple("Command", "name help setup run")
+
+
+def write_cmd(action, ident=True, guard=True, board="write"):
+    return lambda args: run_mutation(args, action, ident, guard, board)
+
+
+def read_cmd(action):
+    return lambda args: run_read(args, action)
+
+
+COMMANDS = [
+    Command("init", "create the queue folder, board and README", None, cmd_init),
+    Command("where", "print the queue's absolute path", None, cmd_where),
+    Command("new", "create an item", setup_new, write_cmd(act_new)),
+    Command("claim", "claim an item", setup_claim, write_cmd(act_claim)),
+    Command("heartbeat", "show you are still working on your claims", setup_heartbeat,
+            write_cmd(act_heartbeat)),
+    Command("state", "set an item's state", setup_state, write_cmd(act_state)),
+    Command("set", "set front-matter fields", setup_set, write_cmd(act_set)),
+    Command("next", "replace an item's Next step", setup_next, write_cmd(act_next)),
+    Command("log", "append a log line", setup_next, write_cmd(act_log)),
+    Command("handover", "pass a claim to another session", setup_handover,
+            write_cmd(act_handover)),
+    Command("release", "give up a claim", setup_force, write_cmd(act_release)),
+    Command("takeover", "take over a stale claim", setup_force, write_cmd(act_takeover)),
+    Command("ready", "list queued items whose dependencies have landed", None,
+            read_cmd(act_ready)),
+    Command("list", "list items", setup_list, read_cmd(act_list)),
+    Command("show", "show one item and its claim", setup_id, read_cmd(act_show)),
+    Command("check", "report inconsistencies (read-only)", None, read_cmd(act_check)),
+    Command("board", "regenerate the board table", None,
+            write_cmd(act_board, ident=False, board="report")),
+    Command("archive", "move finished items to archive/", setup_ids, write_cmd(act_archive)),
+    Command("adopt", "import a hand-kept queue (dry run unless --apply)", setup_adopt,
+            write_cmd(act_adopt, ident=lambda a: a.apply, guard=False, board="none")),
+]
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="ws", description="The single writer for a repo's local .workstreams/ work queue.")
+    parser.add_argument("--version", action="version", version=VERSION)
+    add_common(parser, False)
+    sub = parser.add_subparsers(dest="command", metavar="COMMAND")
+    sub.required = True
+    for cmd in COMMANDS:
+        child = sub.add_parser(cmd.name, help=cmd.help, description=cmd.help)
+        add_common(child, True)
+        if cmd.setup:
+            cmd.setup(child)
+        child.set_defaults(run=cmd.run)
+    return parser
+
+
+def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(errors="backslashreplace")
+    args = build_parser().parse_args(argv)
+    try:
+        return args.run(args)
+    except WsError as exc:
+        warn(exc.message)
+        return exc.code
+    except OSError as exc:
+        warn(str(exc))
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

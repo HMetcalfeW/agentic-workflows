@@ -178,6 +178,9 @@ jobs:
       - name: Codex - CODEX_HOME is honoured
         run: bash .github/ci/setup-tests.sh codex-home
 
+      - name: ws - installed as a copy in ~/.local/bin, with and without Codex
+        run: bash .github/ci/setup-tests.sh ws-install
+
       # bootstrap.sh and doctor.sh run under /bin/bash, which is 3.2 on macOS runners, so the
       # Codex path (copies, hooks.json merge, config block, arrays) is covered by 3.2 too
       - name: Codex under /bin/bash (3.2 on macOS)
@@ -185,3 +188,46 @@ jobs:
         env:
           BASH_UNDER_TEST: /bin/bash
         run: bash .github/ci/setup-tests.sh codex-fresh codex-existing-config
+
+      - name: ws install under /bin/bash (3.2 on macOS)
+        if: runner.os == 'macOS'
+        env:
+          BASH_UNDER_TEST: /bin/bash
+        run: bash .github/ci/setup-tests.sh ws-install
+
+  # bin/ws and its unit tests in tests/ use only the standard library. 3.9 is the oldest
+  # Python that matters: it is what macOS ships as /usr/bin/python3, and on macOS the suite
+  # runs against that file itself rather than a setup-python 3.9, which is not dependable on
+  # Apple-silicon runners.
+  ws:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04 # ubuntu-latest is 26.04, which has no setup-python 3.9 build
+            python: "3.9"
+          - os: ubuntu-latest
+            python: "3.x"
+          - os: macos-latest
+            python: "3.x"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: ws unit tests
+        run: python3 --version && python3 -m unittest discover -s tests -v
+
+      - name: ws unit tests with the system Python
+        if: runner.os == 'macOS'
+        run: |
+          if [ -e /usr/bin/python3 ]; then
+            /usr/bin/python3 --version
+            /usr/bin/python3 -m unittest discover -s tests -v
+          else
+            echo "no /usr/bin/python3 on this runner"
+          fi

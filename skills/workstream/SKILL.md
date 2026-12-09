@@ -1,0 +1,142 @@
+---
+name: workstream
+description: "Coordinate parallel Claude Code and Codex sessions through a repo's local `.workstreams/` queue with the `ws` command. Use at the start of any task in a repo that has the queue, when handing work to another session, when a claim blocks you, and when asked about the board, claims or what is ready."
+argument-hint: "[item id | ready | check]"
+user-invocable: true
+---
+
+# Workstream
+
+Several sessions, Claude Code and Codex, each in its own git worktree, can work one repo at once.
+They coordinate through `.workstreams/`, a local folder in the repo's main checkout that is never
+committed. It holds one file per unit of work (an item), a claim folder while a session holds an
+item, and a board table generated from the items. `ws` is the only writer of that folder: every
+change is one command, run under one lock, and it updates the item, the claim, the log and the
+board together. A claim stays live while its session shows activity and goes stale when it stops.
+
+## 0. Before you start
+
+- If `ws` is not found, stop and tell the owner to run `./bootstrap.sh` in the agent-workflows
+  clone. Do not recreate the queue by hand.
+- Run `ws where`. It prints the queue folder from any worktree. Read `README.md` in that folder: it
+  holds this repo's own policy (what each state means, who merges, who installs). Where it differs
+  from this skill, it wins. If `ws where` finds no queue, the repo does not use one; a single
+  session does not need one. Run `ws init` only when a second session joins and the owner agrees.
+- Pick one name for this session, `<tool>-<short>`, such as `claude-a` or `codex-b`. Pass it as
+  `--as NAME` on every `ws` command that changes anything. Shell state does not carry from one
+  command to the next, so do not rely on an exported variable. Never use another session's name.
+
+## 1. Find work
+
+```
+ws check
+ws ready
+ws list
+ws show alpha
+```
+
+- `ws check` first: it reports what is inconsistent, read-only. Exit 1 means problems; read them
+  before you add to them.
+- `ws ready` lists queued items with no claim whose dependencies have landed. `ws list` shows every
+  open item with its owner and whether the claim is live. `ws show ID` shows one item, its claim,
+  its dependencies and the last log lines.
+- A new piece of work gets an item first:
+
+```
+ws new alpha --title "Short title" --goal "What done looks like" --as claude-a
+ws new beta --title "Follow-up" --depends alpha --as claude-a
+```
+
+An item with unmet dependencies is not ready. Claiming it anyway only warns, so check `ws ready`.
+
+## 2. Claim, then work in your own worktree
+
+```
+ws claim alpha --as claude-a
+ws set alpha worktree=/abs/path/to/worktree branch=feat/alpha --as claude-a
+ws state alpha building -m "plan agreed" --next "Write the tests" --as claude-a
+```
+
+- Claim before you touch the item. It sets you as owner and the state to `claimed`.
+- One worktree per item. Record its absolute path and branch in the item right away: liveness and
+  cleanup use them. A process working in that worktree counts as activity for the claim.
+- The states, in the order work usually moves: `queued`, `claimed`, `building`, `review`,
+  `fixing`, `ci`, `staged`, `merged`, then a finished state (`installed`, `verified` or `done`).
+  `blocked` parks an item that waits on something. Active states need your claim.
+- Setting a finished state releases your claim in the same command. You do not release it
+  separately.
+
+## 3. Keep the queue true
+
+Every change is one command, so it cannot half apply:
+
+```
+ws state alpha review -m "PR opened" --next "Wait for review" --as claude-a
+ws log alpha "CI green on the second run" --as claude-a
+ws next alpha "Merge once the owner approves" --as claude-a
+ws set alpha pr="#70" --as claude-a
+ws heartbeat --as claude-a
+```
+
+- `-m` adds detail to the log line a state change writes; `--next` replaces the Next step in the
+  same write. `ws log` adds a note; `ws next` replaces only the Next step.
+- Use `ws set` for front-matter fields such as `pr` or `branch`, never for `state` or `owner`.
+- A long silent stretch is fine: any `ws` command on the item, and activity in its worktree, keeps
+  the claim live. `ws heartbeat` does only that.
+
+## 4. Hand over, stop, finish
+
+```
+ws handover alpha --to codex-b --state fixing -m "two findings, see the PR" --as claude-a
+ws release alpha -m "parked until beta lands" --as claude-a
+ws state alpha done -m "merged and installed" --as claude-a
+```
+
+- `handover` moves the claim to the named session in one step. Put what the receiver needs in `-m`
+  and `--next`; the receiver's first `ws` command binds its own session.
+- `release` gives the item back to the queue, set to `queued` if it was active. Use it when you
+  stop and nobody picks up.
+- Finish the item with a finished state. Archiving is a separate, explicit step, taken once the
+  claim is gone:
+
+```
+ws check
+ws archive alpha --as claude-a
+```
+
+## 5. When a claim blocks you
+
+`ws claim` or `ws state` refuses with exit 3 and names the holder and a verdict. Read it with
+`ws show ID`.
+
+- **LIVE**: its session runs, a process sits in its worktree, or the item saw recent activity.
+  Leave it. Pick other work from `ws ready`, or ask the holder to hand over.
+- **STALE**: nothing shows activity past the queue's limit. Take it:
+
+```
+ws takeover alpha --as codex-b
+```
+
+- **UNKNOWN**: `ws` could not inspect processes. Treat it like LIVE.
+- Take a LIVE or UNKNOWN claim only on the owner's word, or when you know the session is gone, and
+  say why. The reason is logged with the previous holder:
+
+```
+ws takeover alpha --force --reason "owner confirmed the session is closed" --as codex-b
+```
+
+- `ws release ID --force --reason TEXT` is the same override for a claim you want to drop.
+
+## 6. Rules
+
+- Never hand-edit the board table, anything under `claims/`, or an item's front matter. Use `ws`.
+  An item's Goal and Acceptance prose may be edited by hand; nothing else in the file.
+- If `ws` says the board is not adopted (the board has no generated region), stop and tell the
+  owner. Do not run `ws adopt --apply`; adoption rewrites a hand-kept queue and is the owner's call.
+  A plain `ws adopt` is a dry run and changes nothing.
+- If `ws` reports the queue is locked (exit 4), wait and retry; do not delete the lock file.
+- Run `ws check` after closing out your work; fix what it names with the command it names.
+- `ws` bounds itself: it writes only inside its queue directory (plus one line in
+  `<git common dir>/info/exclude` on `ws init`), refuses to write through symlinks in the queue
+  (the queue path itself is resolved, so a symlinked queue folder is followed to its target, which
+  must itself be named `.workstreams`), reads no file a flag names, and runs only `git`, `ps` and `lsof`. Do not work around a refusal by editing files.

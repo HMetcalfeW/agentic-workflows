@@ -213,3 +213,14 @@ prefix_rule(
     match = ["gh issue view 1"],
     not_match = ["gh issue create"],
 )
+
+# ws is the workstream queue tool (bin/ws). It is safe with any flag: it writes only inside
+# its queue directory, whose name must be .workstreams, and refuses to write when the
+# queue's folders or the files it writes are symlinks, so a planted symlink cannot
+# redirect it. It reads no file named by a flag and runs only git, ps and lsof.
+prefix_rule(
+    pattern = ["ws"],
+    decision = "allow",
+    match = ["ws list", "ws claim alpha --as codex-a"],
+    not_match = ["wsl", "cat ws"],
+)

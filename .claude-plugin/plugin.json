@@ -1,7 +1,7 @@
 {
   "name": "agentic-workflows",
   "version": "0.1.0",
-  "description": "Two skills that run Hunter's way of working: /implement takes an idea to staged, tested, reviewed code; /review produces a verified, evidence-backed review outline. Both dispatch tiered subagents that share one playbook.",
+  "description": "Skills that run Hunter's way of working: /implement takes an idea to staged, tested, reviewed code; /review produces a verified, evidence-backed review outline; /workstream coordinates parallel sessions through a repo's local work queue with the ws tool. They share one playbook, and the first two dispatch tiered subagents.",
   "author": { "name": "Hunter Metcalfe" },
   "license": "Apache-2.0"
 }

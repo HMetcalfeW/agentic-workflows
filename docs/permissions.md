@@ -13,6 +13,7 @@ Allow: mostly read-only commands.
 - `ls`, `rg`, `fd`, `tree`, `jq`
 - `gh pr view`, `list`, `diff`, `checks`, and `gh issue view`
 - `git add`
+- `ws`, the work-queue command, with any arguments (see [The `ws` command](#the-ws-command))
 - `go test` and `go vet`, with arguments
 - `make test` and `make lint`, with no arguments only, because arguments can override variables and
   run commands
@@ -44,6 +45,24 @@ Deny:
 
 `fd` and `tree` stay allowed on purpose. Agents use them constantly, and the denies above cover the
 flags that run commands or write files. The limits below list what those denies miss.
+
+## The `ws` command
+
+`claude/settings.json` allows `Bash(ws)` and `Bash(ws *)`, and `codex/rules/agentic.rules` has a
+`ws` prefix rule, so sessions can run the work-queue command from the `workstream` skill without a
+prompt. That is acceptable with any arguments because `ws` bounds itself: it writes only inside its
+queue directory (plus one line in `<git common dir>/info/exclude` when `ws init` finds the queue
+from the repo), and refuses to write when the queue's folders or the files it writes are symlinks,
+so a symlink planted in a repo's queue cannot redirect its writes. That refusal covers what is
+inside the queue; the queue path itself is resolved first, so a symlinked queue folder is followed
+to its target, which must itself be named `.workstreams`.
+No flag makes it read a file, and the only programs it runs are `git`, `ps` and `lsof`. It is a copy installed by `bootstrap.sh`, so
+an edit in the clone does not change what runs unprompted until you bootstrap again. In Codex an
+allowed command runs outside the sandbox, so those bounds are the only limit there. Identity
+(`--as NAME`) is a convention between cooperating sessions, not authentication. The allow rules
+match the command name `ws`, not a file, so any program named `ws` earlier on PATH would run without
+a prompt; `scripts/doctor.sh` (without `--skip-tools`) FAILs when `command -v ws` is not the
+installed copy at `~/.local/bin/ws`.
 
 ## Limits
 
@@ -104,4 +123,4 @@ differently, because an allow here runs under Claude Code's own permission modes
 rules do not copy the allow list: `fd`, `rg`, `tree`, `jq`, `git log/show/diff`, `go test/vet` and
 `make test/lint` have no Codex rule, which leaves them sandboxed under the default approval policy.
 Only `git status`, `git add`, `git branch --show-current` and `--list`, `git worktree list`, `ls`,
-`gh pr view/list/diff/checks` and `gh issue view` are allowed. See [codex.md](codex.md#limits).
+`gh pr view/list/diff/checks`, `gh issue view` and `ws` are allowed. See [codex.md](codex.md#limits).
