@@ -28,6 +28,12 @@ install Docker Desktop, Colima or OrbStack yourself. `node` is unpinned. Use `mi
 
 - Symlinks `claude/CLAUDE.md`, each skill and each agent into `~/.claude`.
 - Merges `claude/settings.json` into `~/.claude/settings.json`.
+- Copies `bin/ws`, the work-queue tool behind the `workstream` skill, to `~/.local/bin/ws` with
+  mode 755. It is a copy, not a link, for the reason in [codex.md](codex.md#what-gets-installed):
+  `ws` runs without a prompt (see [permissions.md](permissions.md)), so an uncommitted edit or a
+  branch switch in the clone must not change it between bootstraps. After you update `bin/ws`, run
+  `./bootstrap.sh` again. If `~/.local/bin` is not on your PATH, bootstrap warns with the
+  directory; it does not edit your shell rc for this, so add the directory yourself.
 - Adds one marker block to your shell rc.
 
 A rerun with nothing to change creates and modifies nothing.
@@ -127,7 +133,7 @@ The repo ships with commit and PR attribution off (`attribution.commit` and `att
 empty), and `claude/CLAUDE.md` tells agents never to add `Co-Authored-By` lines.
 
 Skills and agents are symlinks, so edits in this checkout take effect at once and `git pull` updates
-the machine. Machine-specific settings, such as notification hooks, stay in `~/.claude/settings.json`
+the machine. `ws` is the exception: it is a copy, so rerun `./bootstrap.sh` to update it. Machine-specific settings, such as notification hooks, stay in `~/.claude/settings.json`
 and are not committed.
 
 ## Doctor
@@ -142,6 +148,9 @@ FAIL:
   `allow`, `ask` and `deny` arrays of strings, or no `deny` list;
 - a rule in `allow`, `ask` or `deny` that `claude/retired-permissions.json` retired (run
   `./bootstrap.sh` to remove it);
+- `ws`: `~/.local/bin/ws` missing, a link, different from the repo's `bin/ws` or not executable
+  (run `./bootstrap.sh`), and, unless `--skip-tools`, `command -v ws` not resolving to it (add
+  `~/.local/bin` to your PATH);
 - a missing `git`, `gh`, `jq`, `rg`, `fd`, `fzf`, `tmux`, `direnv`, `mise`, `uv`, `go`, `node` or
   `claude`;
 - with `codex` installed: a Codex link (`AGENTS.md`, a skill, an agent) that is missing, broken or
@@ -167,7 +176,7 @@ Warn:
   commit signing off, `gh` not authenticated.
 
 `--skip-tools` skips every check that depends on the machine and not on the repo: tool presence,
-Claude Code version, plugins, git signing and `gh`. The Codex checks still run whenever `codex` is
+whether `ws` resolves on PATH, Claude Code version, plugins, git signing and `gh`. The Codex checks still run whenever `codex` is
 installed.
 
 ## CI
@@ -180,3 +189,8 @@ reruns the fresh and migration cases under `/bin/bash` (3.2 on macOS). On the ma
 step runs `codex-fresh` and `codex-existing-config` under `/bin/bash` too, so the Codex path is
 covered by bash 3.2. The `codex-*` cases use a stub `codex` and their own throwaway home, never
 your `~/.codex`, `~/.agents` or `~/.gitconfig`.
+
+A separate `ws` job runs the tool's own tests, `python3 -m unittest discover -s tests`, on Linux
+with Python 3.9 and the current 3.x, and on macOS with the current 3.x and the system Python. The
+`ws-install` bootstrap case checks the copy: a fresh install, backup of a file or link already in
+the way, no pickup of an edit to `bin/ws` until bootstrap runs again, and a no-op rerun.

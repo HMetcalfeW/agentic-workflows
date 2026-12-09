@@ -87,6 +87,25 @@ the bare names apply. Try the namespaced name first and fall back to the bare on
   the target is two files. The orchestrator partitions, briefs, and compiles; it never produces the
   evidence it then judges. A small target means one verifier, not zero.
 
+### Scaled work across sessions
+
+When several sessions (Claude Code and Codex, each in its own worktree) work one repo, they
+coordinate through the repo's local `.workstreams/` queue and the `ws` command. The `workstream`
+skill has the commands. The pattern, whatever the tool:
+
+- **One writer.** Every change to shared state goes through one tool that locks, re-reads and
+  writes atomically. No session edits the board table, a claim or item front matter by hand.
+- **One source of truth, generated views.** The item file is the truth. The board is generated
+  from the items; a view kept by hand drifts.
+- **Claims expire by activity.** A claim is live while its session process runs, a process sits
+  in the item's worktree, or the item saw activity within the queue's TTL. Only a stale claim
+  may be taken over. Forcing one needs a stated reason. Both log the previous holder.
+- **One worktree per item.** Record it in the item, so liveness and cleanup can find it.
+- **Hand over in one step.** Owner file, item owner, log line and board change in one command.
+  Finishing an item releases its claim in the same command. Archiving is a separate step.
+
+A single session does not need a queue. Start one (`ws init`) when a second session joins.
+
 ### The brief (every delegation uses this shape)
 
 ```

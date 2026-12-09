@@ -62,7 +62,9 @@
       "Bash(go test)",
       "Bash(go test *)",
       "Bash(go vet)",
-      "Bash(go vet *)"
+      "Bash(go vet *)",
+      "Bash(ws)",
+      "Bash(ws *)"
     ],
     "ask": [
       "Bash(git commit*)",

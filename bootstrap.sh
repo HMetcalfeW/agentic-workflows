@@ -4,7 +4,8 @@
 # Installs the Brewfile and Claude Code, links CLAUDE.md, skills/ and agents/ into
 # $CLAUDE_DIR, merges claude/settings.json into its settings.json, and adds a source
 # line to your shell rc. When `codex` is installed it also configures Codex the same way
-# (see usage). Anything it replaces is moved to $CLAUDE_DIR/agentic-backups/<stamp>/.
+# (see usage). It also installs bin/ws as a copy at ~/.local/bin/ws, with or without Codex.
+# Anything it replaces is moved to $CLAUDE_DIR/agentic-backups/<stamp>/.
 # A rerun with nothing to change creates and modifies nothing.
 #
 # CLAUDE_DIR           Claude config directory (default ~/.claude)
@@ -70,6 +71,12 @@ When `codex` is on PATH, bootstrap also links ~/.codex/AGENTS.md, the skills in
 ~/.codex, merges the hook into ~/.codex/hooks.json and adds the agentic-workflows block to
 the top of ~/.codex/config.toml. CODEX_HOME replaces ~/.codex everywhere. Git config is
 never touched without --git-hooks.
+
+bin/ws, the workstream queue tool, is always installed as a copy at ~/.local/bin/ws (mode
+755), whether or not Codex is set up. A copy, not a link, because both agents may run `ws`
+without a prompt, so a checkout or branch switch must not change what runs between
+bootstraps. Rerun bootstrap after editing bin/ws. If ~/.local/bin is not on your PATH,
+bootstrap warns; add it yourself (your shell rc is not edited for this).
 
 Packages are installed with `brew bundle install --no-upgrade`: formulae you
 already have are not upgraded.
@@ -721,12 +728,24 @@ plain_git_hooks() {
   elif [ -z "$HP_FOREIGN" ]; then HINT_GIT_HOOKS=1; fi
 }
 
-apply_codex() {
+# apply_copies: installs every queued copy (the ws tool, and the Codex rules and hook)
+apply_copies() {
   local i=0
   while [ "$i" -lt "$NCOPY" ]; do
     copy_file "${COPY_SRC[$i]}" "${COPY_DST[$i]}" "${COPY_MODE[$i]}"
     i=$((i + 1))
   done
+}
+
+# warn_ws_path: ws is installed in ~/.local/bin; saying so is all bootstrap does about PATH
+warn_ws_path() {
+  case ":$PATH:" in
+    *":$HOME/.local/bin:"* | *":$HOME/.local/bin/:"*) ;;
+    *) warn "$HOME/.local/bin is not on PATH, so \`ws\` will not be found; add it to PATH in your shell rc" ;;
+  esac
+}
+
+apply_codex() {
   apply_codex_hooks
   apply_codex_config
   if [ "$USE_GIT_HOOKS" = 1 ]; then apply_git_hooks; else plain_git_hooks; fi
@@ -740,6 +759,7 @@ done
 for a in "$REPO"/agents/*.md; do
   [ -e "$a" ] && add_link "$a" "$CLAUDE_DIR/agents/$(basename "$a")"
 done
+if [ -e "$REPO/bin/ws" ]; then add_copy "$REPO/bin/ws" "$HOME/.local/bin/ws" 755; fi
 if [ "$USE_CODEX" = 1 ] && [ -n "$(codex_bin)" ]; then CODEX_ON=1; plan_codex; fi
 for i in "${!LINK_DST[@]}"; do guard "${LINK_DST[$i]}" "${LINK_SRC[$i]}"; done
 i=0
@@ -796,8 +816,10 @@ park_legacy "$CLAUDE_DIR/skills"
 park_legacy "$CLAUDE_DIR/agents"
 for i in "${!LINK_DST[@]}"; do link "${LINK_SRC[$i]}" "${LINK_DST[$i]}"; done
 apply_settings
+apply_copies
+if [ -e "$REPO/bin/ws" ]; then warn_ws_path; fi
 
-# Codex config (its links were made above)
+# Codex config (its links and copies were made above)
 if [ "$CODEX_ON" = 1 ]; then
   apply_codex
 elif [ "$USE_CODEX" = 1 ]; then

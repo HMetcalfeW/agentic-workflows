@@ -46,6 +46,8 @@ check allow gh pr list --state open
 check allow gh pr diff 12
 check allow gh pr checks 12
 check allow gh issue view 3
+check allow ws list
+check allow ws claim alpha --as codex-a
 
 # prompt
 check prompt git commit -m msg
