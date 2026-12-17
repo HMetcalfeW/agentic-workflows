@@ -5,7 +5,7 @@
 # (AGENTIC_CODEX points at it), so a codex on the host is never used.
 #   bash .github/ci/setup-tests.sh <case>...    (or: all)
 #   cases: fresh-bash fresh-zsh bin-bash migration rc-wiring doctor-links user-rules
-#          legacy-backups repo-guards invalid-settings head-migration nonexistent-dotdot
+#          legacy-backups repo-guards invalid-settings head-migration retired-git-asks nonexistent-dotdot
 #          repo-spellings hardlinks rc-safety permission-shapes brew-bundle negative
 #          shell-source codex-fresh codex-existing-config codex-config-conflict
 #          codex-config-invalid codex-no-python codex-githooks codex-doctor codex-drift
@@ -619,7 +619,7 @@ case_head_migration() {
   expect_rc 1 "doctor with a retired deny rule"
   expect_out "retired rule $deny still present; run ./bootstrap.sh" "doctor with a retired deny rule"
 
-  echo "-- retired ask rules (the shipped list has none, so extend a copy's retired file)"
+  echo "-- a retired ask rule only this copy retires (extend a copy's retired file)"
   reset_home
   make_copy
   jq '.ask += ["Bash(old ask thing)"]' "$COPY/claude/retired-permissions.json" > "$SB/ret.json"
@@ -637,6 +637,46 @@ case_head_migration() {
   doctor_at "$COPY" --skip-tools
   expect_rc 1 "doctor with a retired ask rule"
   expect_out "retired rule Bash(old ask thing) still present" "doctor with a retired ask rule"
+}
+
+# ---- the git asks that were dropped from the shipped policy ----
+
+case_retired_git_asks() {
+  local dropped='["Bash(git checkout *)","Bash(git restore *)","Bash(git rebase *)","Bash(git merge *)","Bash(git branch -d *)","Bash(git worktree remove *)","Bash(git worktree prune*)"]'
+  new_sandbox
+  export SHELL=/bin/bash
+  echo "-- the repo no longer ships the seven asks and still retires them"
+  jq -e --argjson d "$dropped" '.permissions.ask as $a | all($d[]; . as $r | $a | any(. == $r) | not)' \
+    claude/settings.json >/dev/null || fail "claude/settings.json still asks for a dropped git command"
+  jq -e --argjson d "$dropped" '.ask as $a | all($d[]; . as $r | $a | any(. == $r))' \
+    claude/retired-permissions.json >/dev/null || fail "claude/retired-permissions.json does not retire all seven"
+  jq -e '.permissions.ask | (any(. == "Bash(git commit*)")) and (any(. == "Bash(git push*)")) and (any(. == "Bash(git branch -D *)")) and (any(. == "Bash(git reset *)")) and (any(. == "Bash(git clean *)")) and (any(. == "Bash(git tag *)"))' \
+    claude/settings.json >/dev/null || fail "claude/settings.json lost an ask that must stay"
+
+  echo "-- an existing install that has the seven asks"
+  mkdir -p "$HOME/.claude"
+  jq -n --argjson d "$dropped" '{permissions: {ask: ($d + ["Bash(git commit*)", "Bash(git push*)", "Bash(kubectl delete *)"])}}' \
+    > "$HOME/.claude/settings.json"
+  bootstrap
+  expect_rc 0 "bootstrap over the dropped git asks"
+  expect_out "removed 7 retired permission rules" "bootstrap over the dropped git asks"
+  jq -e --argjson d "$dropped" '.permissions.ask as $a | all($d[]; . as $r | $a | any(. == $r) | not)' \
+    "$HOME/.claude/settings.json" >/dev/null || fail "a dropped git ask is still in settings.json"
+  jq -e '.permissions.ask | (any(. == "Bash(git commit*)")) and (any(. == "Bash(git push*)")) and (any(. == "Bash(kubectl delete *)")) and (any(. == "Bash(git branch -D *)"))' \
+    "$HOME/.claude/settings.json" >/dev/null || fail "bootstrap dropped a kept ask or the user's own ask"
+  jq -e '.permissions.allow | any(. == "Bash(git checkout *)" or . == "Bash(git merge *)") | not' \
+    "$HOME/.claude/settings.json" >/dev/null || fail "a dropped git command was moved into allow"
+  assert_no_retired_rules "$HOME/.claude/settings.json"
+  doctor --skip-tools
+  expect_rc 0 "doctor after dropping the git asks"
+  assert_rerun_is_noop
+
+  echo "-- a fresh install never gets them"
+  reset_home
+  bootstrap
+  expect_rc 0 "bootstrap on a fresh HOME"
+  jq -e --argjson d "$dropped" '.permissions.ask as $a | all($d[]; . as $r | $a | any(. == $r) | not)' \
+    "$HOME/.claude/settings.json" >/dev/null || fail "a fresh install asks for a dropped git command"
 }
 
 # ---- CLAUDE_DIR with ".." through a missing directory ----
@@ -2080,7 +2120,7 @@ case_ws_install() {
 [ "$#" -gt 0 ] || { echo "usage: setup-tests.sh <case>... | all" >&2; exit 2; }
 if [ "$1" = all ]; then
   set -- fresh-bash fresh-zsh bin-bash migration rc-wiring doctor-links user-rules legacy-backups \
-    repo-guards invalid-settings head-migration nonexistent-dotdot repo-spellings hardlinks rc-safety \
+    repo-guards invalid-settings head-migration retired-git-asks nonexistent-dotdot repo-spellings hardlinks rc-safety \
     permission-shapes brew-bundle negative shell-source codex-fresh codex-existing-config \
     codex-config-conflict codex-config-invalid codex-no-python codex-githooks codex-doctor \
     codex-drift codex-guard codex-off codex-home ws-install
@@ -2099,6 +2139,7 @@ for c in "$@"; do
     repo-guards) (case_repo_guards) ;;
     invalid-settings) (case_invalid_settings) ;;
     head-migration) (case_head_migration) ;;
+    retired-git-asks) (case_retired_git_asks) ;;
     nonexistent-dotdot) (case_nonexistent_dotdot) ;;
     repo-spellings) (case_repo_spellings) ;;
     hardlinks) (case_hardlinks) ;;

@@ -20,7 +20,15 @@
     "Bash(go vet*)",
     "Bash(go build*)"
   ],
-  "ask": [],
+  "ask": [
+    "Bash(git checkout *)",
+    "Bash(git restore *)",
+    "Bash(git rebase *)",
+    "Bash(git merge *)",
+    "Bash(git branch -d *)",
+    "Bash(git worktree remove *)",
+    "Bash(git worktree prune*)"
+  ],
   "deny": [
     "Bash(rm -rf /*)",
     "Bash(rm -rf ~*)"

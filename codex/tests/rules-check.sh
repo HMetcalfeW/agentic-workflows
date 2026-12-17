@@ -55,15 +55,9 @@ check prompt git push origin main
 check prompt git push -u origin feature
 check prompt git reset --hard HEAD
 check prompt git clean -fd
-check prompt git checkout main
-check prompt git restore file.go
-check prompt git rebase main
-check prompt git merge main
 check prompt git tag v1.0.0
 check prompt git branch -D old
-check prompt git branch -d old
-check prompt git worktree remove ../wt
-check prompt git worktree prune
+check prompt git branch --delete old
 check prompt git add -p
 check prompt git add -i
 check prompt git add --edit
@@ -110,6 +104,13 @@ check none cat README.md
 check none make build
 check none make
 check none git branch newname
+check none git checkout main
+check none git restore file.go
+check none git rebase main
+check none git merge main
+check none git branch -d old
+check none git worktree remove ../wt
+check none git worktree prune
 check none git -C repo push --force
 check none rm -rf build
 check none go build ./...
@@ -118,6 +119,7 @@ check none gh pr comment 1
 # documented gaps: these slip through prefix matching, pinned so a change is noticed
 check prompt git push origin main --force
 check none git diff --output=x
+check none git branch -d -f old
 check none rg foo --pre cat
 check none fd -e go -x rm
 check allow git add file.go -p

@@ -112,27 +112,19 @@ prefix_rule(
 # ---- prompt ----
 
 prefix_rule(
-    pattern = ["git", ["commit", "push", "reset", "clean", "checkout", "restore", "rebase", "merge", "tag"]],
+    pattern = ["git", ["commit", "push", "reset", "clean", "tag"]],
     decision = "prompt",
     justification = "This changes history, the index, the worktree or a remote. Confirm first.",
-    match = ["git commit -m x", "git push origin main", "git reset --hard", "git clean -fd", "git checkout main", "git restore f", "git rebase main", "git merge main", "git tag v1"],
-    not_match = ["git status", "git diff"],
+    match = ["git commit -m x", "git push origin main", "git reset --hard", "git clean -fd", "git tag v1"],
+    not_match = ["git status", "git diff", "git checkout main", "git restore f", "git rebase main", "git merge main"],
 )
 
 prefix_rule(
-    pattern = ["git", "branch", ["-d", "-D", "--delete"]],
+    pattern = ["git", "branch", ["-D", "--delete"]],
     decision = "prompt",
-    justification = "Deleting a branch. Confirm first.",
-    match = ["git branch -D old", "git branch -d old", "git branch --delete old"],
-    not_match = ["git branch --list", "git branch -v"],
-)
-
-prefix_rule(
-    pattern = ["git", "worktree", ["remove", "prune"]],
-    decision = "prompt",
-    justification = "Removing a worktree. Confirm first.",
-    match = ["git worktree remove ../wt", "git worktree prune"],
-    not_match = ["git worktree list"],
+    justification = "Force-deleting a branch. Confirm first.",
+    match = ["git branch -D old", "git branch --delete old"],
+    not_match = ["git branch --list", "git branch -v", "git branch -d old"],
 )
 
 prefix_rule(

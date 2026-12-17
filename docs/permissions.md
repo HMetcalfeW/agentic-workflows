@@ -21,9 +21,13 @@ Allow: mostly read-only commands.
 Ask:
 
 - `git commit`, and any push that is not denied
-- `git reset`, `clean`, `checkout`, `restore`, `rebase`, `merge`, `tag`, `branch -d`/`-D`,
-  `worktree remove`/`prune`
+- `git reset`, `clean`, `tag` and `branch -D`
 - `go test` with profile, trace or outputdir flags, and `go vet -fix`
+
+`git checkout`, `restore`, `rebase`, `merge`, `branch -d`, `worktree remove` and `worktree prune` no
+longer ask. They are not in the allow list either, so in default mode they still prompt, and under
+auto mode the classifier decides. They are listed in `claude/retired-permissions.json`, so
+`./bootstrap.sh` removes them from the `ask` list of an existing `~/.claude/settings.json`.
 
 Deny:
 
@@ -124,3 +128,10 @@ rules do not copy the allow list: `fd`, `rg`, `tree`, `jq`, `git log/show/diff`,
 `make test/lint` have no Codex rule, which leaves them sandboxed under the default approval policy.
 Only `git status`, `git add`, `git branch --show-current` and `--list`, `git worktree list`, `ls`,
 `gh pr view/list/diff/checks`, `gh issue view` and `ws` are allowed. See [codex.md](codex.md#limits).
+
+The Codex prompt rules cover `git commit`, `push`, `reset`, `clean` and `tag`, plus `git branch -D` and
+`--delete`. `git branch -d` does not prompt, but `--delete` does: a prefix rule sees only the first
+flag, and `git branch --delete --force x` is a force delete, so the long form stays on the safe side.
+`git branch -d -f x` is the same force delete and is not caught. There is no Codex rule for `checkout`,
+`restore`, `rebase`, `merge` or `git worktree remove`/`prune`, so they follow the default approval
+policy.
