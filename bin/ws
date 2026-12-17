@@ -1833,7 +1833,10 @@ def check_claims(ctx, found, notes):
         if claim.owner_file is None:
             notes.append("note: %s is hand-made and has no owner file" % path)
         verdict = liveness(ctx, claim, item)
-        if verdict.kind == "STALE":
+        if verdict.kind == "STALE" and item.parsed and (item.state() == "blocked" or item.state() in PARKED):
+            notes.append("note: %s: stale claim on a %s item (%s); `ws takeover %s` when you pick it up" % (
+                path, item.state(), "; ".join(verdict.reasons), iid))
+        elif verdict.kind == "STALE":
             found.append("%s: stale claim (%s); may be taken over: `ws takeover %s`" % (
                 path, "; ".join(verdict.reasons), iid))
         elif verdict.kind == "UNKNOWN":
