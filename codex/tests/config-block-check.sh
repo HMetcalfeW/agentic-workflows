@@ -110,6 +110,7 @@ if command -v codex >/dev/null 2>&1; then
         if [ "$(sb "$tmp/fakehome/$f")" = v ]; then ok; else bad "sandbox could not read ~/$f"; fi
       done
       # ... but not writable (control: the same write works inside the workspace)
+      # shellcheck disable=SC2016  # $1 is for the inner sh
       sbw() { HOME=$tmp/fakehome CODEX_HOME=$tmp/home-sb codex sandbox -P agentic -C "$tmp/ws" sh -c 'echo w >> "$1"' sh "$1" >/dev/null 2>&1; }
       sbw "$tmp/ws/normal.txt"
       if [ "$(wc -l <"$tmp/ws/normal.txt" | tr -d ' ')" = 2 ]; then ok; else bad "sandbox write control: the workspace write did not work"; fi
