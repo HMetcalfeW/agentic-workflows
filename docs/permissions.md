@@ -116,8 +116,12 @@ Other:
 
 `codex/rules/agentic.rules` and the sandbox profile in `codex/config.block.toml` carry this policy to
 Codex, with weaker matching. Rules match leading tokens only, so a flag in any other position, or
-with an attached value, is not caught. Path denies apply only to sandboxed commands, and a Codex
-`allow` runs outside the sandbox with no prompt.
+with an attached value, is not caught. The sandbox profile denies only workspace `.env` files and
+makes `~/.ssh`, `~/.aws`, `~/.gnupg` and `~/.config/gh` read-only, where Claude denies reading
+them. A sandboxed command can therefore read the credential files and, with network limited to
+`api.github.com`, reach that host without approval, so it could send credentials to GitHub (a gist,
+for example); that is the accepted trade-off. The profile applies only to sandboxed commands, and a
+Codex `allow` runs outside the sandbox with no prompt.
 
 That makes an allow rule more dangerous there than here: an allowed `fd`, `rg`, `go test`, `make`
 or `git log` could run arbitrary commands or write files unprompted through flags a prefix rule

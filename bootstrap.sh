@@ -520,11 +520,12 @@ codex_config_py() {
   local py=$1
   shift
   "$py" -I - "$@" <<'PY'
-import sys, tomllib
+import re, sys, tomllib
 
 BEGIN = "# >>> agentic-workflows >>>"
 END = "# <<< agentic-workflows <<<"
 TOP_KEYS = ("default_permissions", "project_doc_fallback_filenames", "project_doc_max_bytes", "sandbox_mode")
+SHIPPED_TOP = TOP_KEYS[:3]
 
 
 def refuse(why):
@@ -537,6 +538,33 @@ def parse(text, kind="parse"):
         return tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
         refuse(kind + " " + str(e))
+
+
+def foreign_statements(region):
+    """Lines between the markers that the shipped block never had (Codex or the user wrote them,
+    e.g. `codex features enable x` adds features.x = true after the block's last key)."""
+    stmts, buf = [], []
+    for l in region:
+        if not buf and (not l.strip() or l.lstrip().startswith("#")):
+            continue
+        if not buf and l.lstrip().startswith("["):
+            refuse("region a table header inside the block")
+        buf.append(l)
+        try:
+            d = tomllib.loads("\n".join(buf))
+        except tomllib.TOMLDecodeError:
+            continue
+        top = list(d)
+        sub = d[top[0]] if isinstance(d[top[0]], dict) else {}
+        if top[0] in SHIPPED_TOP or (top[0] == "permissions" and list(sub) == ["agentic"]):
+            pass
+        elif top[0] == "features" and list(sub) == ["network_proxy"]:
+            if sub["network_proxy"] is not True:
+                refuse("inside features.network_proxy")
+        else:
+            stmts.append(buf)
+        buf = []
+    return stmts
 
 
 cfg, blk = sys.argv[1], sys.argv[2]
@@ -562,19 +590,24 @@ if len(begins) != len(ends) or len(begins) > 1 or (begins and ends[0] < begins[0
 managed = [BEGIN] + block.split("\n")[:-1] + [END]
 
 outside = text
+foreign = []
 if begins:
     b, e = begins[0], ends[0]
     outside = "\n".join(lines[:b] + lines[e + 1:])
+    foreign = foreign_statements(lines[b + 1:e])
+moved = [l for st in foreign for l in st]
 d = parse(outside, "markers")
 for k in TOP_KEYS:
     if k in d:
         refuse("conflict " + k)
 if isinstance(d.get("permissions"), dict) and "agentic" in d["permissions"]:
     refuse("conflict permissions.agentic")
+if isinstance(d.get("features"), dict) and "network_proxy" in d["features"]:
+    refuse("conflict features.network_proxy")
 
 if begins:
     status = "noop" if [l.rstrip("\r") for l in lines[b:e + 1]] == managed else "replace"
-    new = "\n".join(lines[:b] + managed + lines[e + 1:])
+    new = "\n".join(lines[:b] + managed + moved + lines[e + 1:])
 else:
     status = "insert"
     new = "\n".join(managed) + "\n" + ("\n" + text if text else "")
@@ -583,12 +616,20 @@ else:
 try:
     nd = tomllib.loads(new)
 except tomllib.TOMLDecodeError as e:
-    refuse("merge " + ("permissions" if isinstance(d.get("permissions"), dict) else str(e)))
+    if re.search(r"^[ \t]*\[[ \t]*permissions[ \t]*\]", outside, re.M):
+        refuse("merge permissions")
+    if re.search(r"^[ \t]*\[[ \t]*features[ \t]*\]", outside, re.M):
+        refuse("merge features")
+    if foreign:
+        refuse("inside " + ", ".join(st[0].split("=")[0].strip() for st in foreign))
+    refuse("merge " + str(e))
 if nd.get("default_permissions") != "agentic" or "agentic" not in nd.get("permissions", {}):
     refuse("placement")
 if out and status != "noop":
     with open(out, "wb") as f:
         f.write(new.encode("utf-8"))
+if moved:
+    status += " moved " + ", ".join(st[0].split("=")[0].strip() for st in foreign)
 print(status)
 PY
 }
@@ -616,10 +657,13 @@ apply_codex_config() {
   rc=0; res=$(codex_config_py "$py" "$cfg" "$blk") || rc=$?
   case "$res" in
     noop) say "Codex config already up to date: $cfg"; return 0 ;;
-    insert | replace) ;;
+    insert | replace | "replace moved "*) ;;
+    "refuse region "*) warn "$cfg has ${res#refuse region } between the agentic-workflows markers, so bootstrap cannot tell which lines are its own; skipped the config step and left the file unchanged. Move it out of the markers, then rerun."; return 0 ;;
+    "refuse inside "*) warn "$cfg sets ${res#refuse inside } inside the agentic-workflows block, where it cannot stay (it conflicts with the block or with a line outside it); skipped the config step and left the file unchanged. Move or remove that line, then rerun."; return 0 ;;
     "refuse parse "*) warn "$cfg does not parse as TOML (${res#refuse parse }); skipped the config step and left the file unchanged. Fix it, then rerun."; return 0 ;;
     "refuse conflict "*) warn "$cfg sets ${res#refuse conflict } outside the agentic-workflows block; skipped the config step and left the file unchanged. Remove that key or merge $blk by hand."; return 0 ;;
     "refuse merge permissions") warn "$cfg defines [permissions], and the agentic-workflows block sets permissions.agentic.* at the top level, so TOML would reject the merged file; skipped the config step and left the file unchanged. Merge $blk by hand."; return 0 ;;
+    "refuse merge features") warn "$cfg defines [features], and the agentic-workflows block sets features.network_proxy at the top level, so TOML would reject the merged file; skipped the config step and left the file unchanged. Merge $blk by hand (put network_proxy = true under your [features] table and drop the features line from the block)."; return 0 ;;
     "refuse merge "*) warn "$cfg is valid TOML but the agentic-workflows block does not fit in front of it (${res#refuse merge }); skipped the config step and left the file unchanged. Merge $blk by hand."; return 0 ;;
     "refuse markers"*) warn "$cfg has an unpaired or repeated agentic-workflows marker line; skipped the config step and left the file unchanged. Fix the markers, then rerun."; return 0 ;;
     "refuse placement") warn "$cfg: the agentic-workflows block is below a [table] header, where its keys would join that table; skipped the config step and left the file unchanged. Move the block to the top of the file."; return 0 ;;
@@ -641,6 +685,9 @@ apply_codex_config() {
     return 0
   fi
   if [ "$res" = insert ]; then say "inserted agentic-workflows block into $cfg"; else say "updated agentic-workflows block in $cfg"; fi
+  case "$res" in
+    "replace moved "*) say "moved ${res#replace moved } from inside the agentic-workflows block to just below it in $cfg, so the block stays as shipped and the setting is kept" ;;
+  esac
 }
 
 # collect_hooks_paths: prints every core.hooksPath value that applies outside any repo
