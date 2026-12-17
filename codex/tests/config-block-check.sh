@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Checks codex/config.block.toml: it parses, it merges into an existing config
-# without breaking TOML, Codex loads it, and (macOS) the sandbox enforces the denies.
+# without breaking TOML, Codex loads it, and (macOS) the sandbox enforces the denies
+# (.env files), keeps the credential directories read-only and limits the network to the
+# listed domains.
 # Everything runs in throwaway dirs; the real ~/.codex is never read.
 set -u
 
@@ -46,11 +48,19 @@ expect "fragment" "$block" 'd["project_doc_max_bytes"]' '65536'
 expect "fragment" "$block" 'd["permissions"]["agentic"]["extends"]' '":workspace"'
 # shellcheck disable=SC2088 # the literal ~ is the TOML key
 for p in '~/.ssh' '~/.aws' '~/.gnupg' '~/.config/gh'; do
-  expect "fragment" "$block" "d['permissions']['agentic']['filesystem']['$p']" '"deny"'
+  expect "fragment" "$block" "d['permissions']['agentic']['filesystem']['$p']" '"read"'
 done
 for g in '**/*.env' '**/.env' '**/.env.*'; do
   expect "fragment" "$block" "d['permissions']['agentic']['filesystem'][':workspace_roots']['$g']" '"deny"'
 done
+expect "fragment" "$block" "d['permissions']['agentic']['network']['enabled']" 'true'
+expect "fragment" "$block" "d['permissions']['agentic']['network']['domains']['api.github.com']" '"allow"'
+expect "fragment" "$block" "d['features']['network_proxy']" 'true'
+# negative: only api.github.com is listed, no top-level filesystem entry is "deny" (the credential
+# directories are "read"), and the three .env globs are all "deny"
+expect "fragment" "$block" "list(d['permissions']['agentic']['network']['domains'])" '["api.github.com"]'
+expect "fragment" "$block" "sorted(k for k, v in d['permissions']['agentic']['filesystem'].items() if v == 'deny')" '[]'
+expect "fragment" "$block" "sorted(d['permissions']['agentic']['filesystem'][':workspace_roots'].values())" '["deny", "deny", "deny"]'
 
 # 2. inserted at the top of a config that already has keys and tables
 cat >"$tmp/existing.toml" <<'EOF'
@@ -95,9 +105,41 @@ if command -v codex >/dev/null 2>&1; then
       done
       # .env.example stays blocked: a read entry does not reopen a path under a glob deny
       if [ -z "$(sb .env.example)" ]; then ok; else bad ".env.example became readable; update the comments and docs"; fi
+      # the credential directories are readable (tools read their configuration there) ...
       for f in .ssh/k .aws/credentials .gnupg/k .config/gh/hosts.yml; do
-        if [ -z "$(sb "$tmp/fakehome/$f")" ]; then ok; else bad "sandbox let cat read ~/$f"; fi
+        if [ "$(sb "$tmp/fakehome/$f")" = v ]; then ok; else bad "sandbox could not read ~/$f"; fi
       done
+      # ... but not writable (control: the same write works inside the workspace)
+      sbw() { HOME=$tmp/fakehome CODEX_HOME=$tmp/home-sb codex sandbox -P agentic -C "$tmp/ws" sh -c 'echo w >> "$1"' sh "$1" >/dev/null 2>&1; }
+      sbw "$tmp/ws/normal.txt"
+      if [ "$(wc -l <"$tmp/ws/normal.txt" | tr -d ' ')" = 2 ]; then ok; else bad "sandbox write control: the workspace write did not work"; fi
+      for f in .ssh/k .aws/credentials .gnupg/k .config/gh/hosts.yml; do
+        sbw "$tmp/fakehome/$f"
+        if [ "$(cat "$tmp/fakehome/$f")" = v ]; then ok; else bad "sandbox wrote to ~/$f"; fi
+      done
+      # network: the listed domain is reachable and an unlisted one is not (needs network_proxy).
+      # Probe outside the sandbox first; offline, count a skip, not a pass.
+      if command -v curl >/dev/null 2>&1 && curl -sS -o /dev/null --max-time 10 https://api.github.com 2>/dev/null; then
+        sbn() { HOME=$tmp/fakehome CODEX_HOME=$tmp/home-sb codex sandbox -P agentic -C "$tmp/ws" curl -sS -o /dev/null -w '%{http_code}' --max-time 15 "$@" 2>/dev/null; }
+        case "$(sbn https://api.github.com)" in 2* | 3* | 4*) ok ;; *) bad "sandbox could not reach api.github.com" ;; esac
+        case "$(sbn https://example.com)" in 2* | 3*) bad "sandbox reached example.com, which is not in the domain list" ;; *) ok ;; esac
+        # a direct connection that skips the proxy must fail: the sandbox, not the proxy, closes the rest
+        case "$(sbn --noproxy '*' https://api.github.com)" in 2* | 3* | 4*) bad "sandbox made a direct connection past the proxy" ;; *) ok ;; esac
+        # the same block without network_proxy must open every host: proves the feature is what enforces the
+        # list. Probe example.com outside the sandbox first, so a network that blocks it upstream skips.
+        if curl -sS -o /dev/null --max-time 10 https://example.com 2>/dev/null; then
+          mkdir -p "$tmp/home-np"
+          grep -v '^features\.network_proxy' "$block" >"$tmp/home-np/config.toml"
+          case "$(HOME=$tmp/fakehome CODEX_HOME=$tmp/home-np codex sandbox -P agentic -C "$tmp/ws" curl -sS -o /dev/null -w '%{http_code}' --max-time 15 https://example.com 2>/dev/null)" in
+            2* | 3*) ok ;;
+            *) bad "without network_proxy the sandbox should reach example.com (docs say the list is not enforced)" ;;
+          esac
+        else
+          echo "SKIP  config-block-check: example.com is not reachable outside the sandbox, skipping the no-proxy control"
+        fi
+      else
+        echo "SKIP  config-block-check: offline (or no curl), skipping the sandbox network checks"
+      fi
     else
       echo "SKIP  config-block-check: sandbox not usable here, skipping the enforcement checks"
     fi

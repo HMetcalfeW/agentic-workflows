@@ -1006,7 +1006,9 @@ assert_codex_config_block() { # needs TOMLPY
 d = tomllib.load(open(sys.argv[1], "rb"))
 assert d["default_permissions"] == "agentic"
 assert d["project_doc_fallback_filenames"] == ["CLAUDE.md"]
-assert d["permissions"]["agentic"]["extends"] == ":workspace"' "$cfg" || fail "config.toml does not parse with the block's keys at the top level"
+assert d["permissions"]["agentic"]["extends"] == ":workspace"
+assert d["features"]["network_proxy"] is True
+assert d["permissions"]["agentic"]["network"]["domains"] == {"api.github.com": "allow"}' "$cfg" || fail "config.toml does not parse with the block's keys at the top level"
 }
 
 # assert_config_tail <original>: everything below the block (and one blank line) is the original, byte for byte
@@ -1212,6 +1214,90 @@ case_codex_config_conflict() {
   cmp -s "$cfg" "$SB/cfg.orig" || fail "config.toml changed although the merge conflicts"
   [ -z "$(backup_matching '*config.toml*')" ] || fail "config.toml was backed up although nothing was written"
   assert_codex_links
+
+  echo "-- a [features] table: a merge conflict (the block's features.network_proxy would define it twice)"
+  reset_home
+  mkdir -p "$HOME/.codex"
+  printf 'model = "m"\n\n[features]\nfoo = true\n' > "$cfg"
+  cp "$cfg" "$SB/cfg.orig"
+  bootstrap
+  expect_rc 0 "bootstrap with a [features] table"
+  expect_out "$cfg defines [features]" "bootstrap with a [features] table"
+  expect_out "network_proxy = true under your [features] table" "bootstrap with a [features] table"
+  if grep -F 'does not parse as TOML' "$OUT" >/dev/null; then fail "a valid config.toml was reported as unparseable"; fi
+  cmp -s "$cfg" "$SB/cfg.orig" || fail "config.toml changed although the merge conflicts"
+  [ -z "$(backup_matching '*config.toml*')" ] || fail "config.toml was backed up although nothing was written"
+  assert_codex_links
+
+  echo "-- features.network_proxy set by the user in a [features] table is a conflict"
+  reset_home
+  mkdir -p "$HOME/.codex"
+  printf '[features]\nnetwork_proxy = false\n' > "$cfg"
+  cp "$cfg" "$SB/cfg.orig"
+  bootstrap
+  expect_rc 0 "bootstrap with features.network_proxy set"
+  expect_out "sets features.network_proxy outside the agentic-workflows block" "bootstrap with features.network_proxy set"
+  cmp -s "$cfg" "$SB/cfg.orig" || fail "config.toml changed although features.network_proxy conflicts"
+  assert_codex_links
+
+  echo "-- features.* dotted keys at the top level merge: the result is valid TOML with the feature on"
+  reset_home
+  mkdir -p "$HOME/.codex"
+  printf 'features.other = true\n' > "$cfg"
+  cp "$cfg" "$SB/cfg.orig"
+  bootstrap
+  expect_rc 0 "bootstrap with a dotted features key"
+  assert_codex_config_block
+  assert_config_tail "$SB/cfg.orig"
+  "$TOMLPY" -I -c 'import sys, tomllib; d = tomllib.load(open(sys.argv[1], "rb")); assert d["features"] == {"network_proxy": True, "other": True}, d["features"]' "$cfg" \
+    || fail "the merged config does not have features.network_proxy on next to the user's feature"
+
+  echo "-- [permissions.other] with a [features] table reports features, not permissions"
+  reset_home
+  mkdir -p "$HOME/.codex"
+  printf '[permissions.other]\nfoo = 1\n\n[features]\nbar = true\n' > "$cfg"
+  cp "$cfg" "$SB/cfg.orig"
+  bootstrap
+  expect_rc 0 "bootstrap with [permissions.other] and [features]"
+  expect_out "$cfg defines [features]" "bootstrap with [permissions.other] and [features]"
+  if grep -F 'defines [permissions]' "$OUT" >/dev/null; then fail "[permissions.other] was reported as a [permissions] conflict"; fi
+  cmp -s "$cfg" "$SB/cfg.orig" || fail "config.toml changed although the merge conflicts"
+
+  echo "-- a line Codex adds inside the block (codex features enable) is moved below it, not dropped"
+  reset_home
+  mkdir -p "$HOME/.codex"
+  bootstrap
+  expect_rc 0 "first bootstrap run"
+  assert_codex_config_block
+  awk '/^# <<< agentic-workflows <<<$/{print "features.undo = true"} {print}' "$cfg" > "$SB/cfg.edit" && cat "$SB/cfg.edit" > "$cfg"
+  doctor --skip-tools
+  expect_out "agentic-workflows block is outdated" "doctor with a line added inside the block"
+  bootstrap
+  expect_rc 0 "bootstrap with a line added inside the block"
+  expect_out "moved features.undo from inside the agentic-workflows block" "bootstrap with a line added inside the block"
+  assert_codex_config_block
+  "$TOMLPY" -I -c 'import sys, tomllib; d = tomllib.load(open(sys.argv[1], "rb")); assert d["features"] == {"network_proxy": True, "undo": True}, d["features"]' "$cfg" \
+    || fail "the moved feature is not kept next to features.network_proxy"
+  [ "$(sed -n '/^# <<< agentic-workflows <<<$/{n;p;}' "$cfg")" = "features.undo = true" ] || fail "features.undo is not directly below the end marker"
+  cp "$cfg" "$SB/cfg.after"
+  bootstrap
+  expect_rc 0 "rerun after the move"
+  expect_out "Codex config already up to date" "rerun after the move"
+  cmp -s "$cfg" "$SB/cfg.after" || fail "the rerun changed config.toml"
+  doctor --skip-tools
+  if grep -F 'agentic-workflows block is outdated' "$OUT" >/dev/null; then fail "doctor still reports the block as outdated after the move"; fi
+
+  echo "-- a changed features.network_proxy inside the block is refused"
+  reset_home
+  mkdir -p "$HOME/.codex"
+  bootstrap
+  expect_rc 0 "first bootstrap run"
+  awk '{ if ($0 == "features.network_proxy = true") print "features.network_proxy = false"; else print }' "$cfg" > "$SB/cfg.edit" && cat "$SB/cfg.edit" > "$cfg"
+  cp "$cfg" "$SB/cfg.orig"
+  bootstrap
+  expect_rc 0 "bootstrap with features.network_proxy = false in the block"
+  expect_out "sets features.network_proxy inside the agentic-workflows block" "bootstrap with features.network_proxy = false in the block"
+  cmp -s "$cfg" "$SB/cfg.orig" || fail "config.toml changed although features.network_proxy was changed inside the block"
 
   echo "-- a sub-table of permissions is not a conflict"
   reset_home

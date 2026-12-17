@@ -38,11 +38,27 @@ the repo, or (the hook and `ws`) is not executable, and tells you to run `./boot
 skills, agents and `AGENTS.md` stay links, so `git pull` updates them.
 
 The config block sets `default_permissions = "agentic"`, which extends Codex's `:workspace` sandbox
-and denies `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/gh` and `.env` files in the workspace. It also
+and denies `.env` files in the workspace. `~/.ssh`, `~/.aws`, `~/.gnupg` and `~/.config/gh` are
+read-only, so tools can read their configuration from the sandbox. Network is limited to the
+listed domains, and only `api.github.com` is reachable: the block turns on Codex's experimental
+`network_proxy` feature (`features.network_proxy = true`), which is what makes Codex enforce the
+domain list (without it, `network.enabled = true` opens every host). git to github.com (SSH and
+HTTPS) and the AWS APIs are blocked. **Accepted trade-off:** a sandboxed command can read the
+credential files and reach `api.github.com` without approval, so it could send credentials to
+GitHub (a gist, for example).
+
+A `[features]` or `[permissions]` table already in `config.toml` makes bootstrap refuse and leave
+the file alone (the block's dotted keys would define the table twice). Merge the block by hand
+then: put `network_proxy = true` under your `[features]` table and drop the block's `features` line.
+Bootstrap and `scripts/doctor.sh` keep warning about the file, because the block is not between the
+markers; there is no way to mark a hand merge as accepted. Lines Codex or you add between the
+markers (`codex features enable x` writes `features.x = true` there) are moved to just below the end
+marker on the next run, with a message, not dropped; a changed `features.network_proxy` inside the
+block is refused. The block also
 lets Codex read `CLAUDE.md` as a fallback project doc and raises `project_doc_max_bytes` to 65536.
 Bootstrap leaves `config.toml` alone, and warns, if the file does not parse, if you already set
-`default_permissions`, `project_doc_fallback_filenames`, `project_doc_max_bytes`, `sandbox_mode` or
-`permissions.agentic`, or if the markers are unpaired. It needs a Python with `tomllib` (3.11 or
+`default_permissions`, `project_doc_fallback_filenames`, `project_doc_max_bytes`, `sandbox_mode`,
+`features.network_proxy` or `permissions.agentic`, or if the markers are unpaired. It needs a Python with `tomllib` (3.11 or
 later) to edit the file. Anything it replaces is backed up under
 `~/.claude/agentic-backups/<timestamp>/home/`.
 
@@ -186,8 +202,10 @@ control. Read these before relying on it.
   denied but `fd -e go -x cmd` is not. `git push origin main --force` is not matched either. A flag
   with a value attached (`--output=x`, `-ldflags=x`, `--force-with-lease=ref`) and `+refspec`
   pushes are not matched.
-- Path denies exist only in the sandbox profile, and apply only to commands that run sandboxed. The
-  Claude denies on `.ssh` and similar arguments, and on `jq` `env`, have no rules equivalent.
+- Path restrictions exist only in the sandbox profile, and apply only to commands that run
+  sandboxed. The profile denies workspace `.env` files and makes `~/.ssh`, `~/.aws`, `~/.gnupg` and
+  `~/.config/gh` read-only. Claude denies even reading those four, and Codex does not. The Claude
+  denies on `.ssh` and similar arguments, and on `jq` `env`, have no rules equivalent.
 - **`allow` in Codex means "run outside the sandbox, no prompt", and a prefix rule cannot
   exclude flags.** An allowed `fd`, `rg`, `go test`, `make` or `git log` could run arbitrary
   commands or write files unprompted through flags no prefix rule can name (`fd -x`, `rg --pre`,
@@ -199,7 +217,8 @@ control. Read these before relying on it.
   `.workstreams` queue, plus one line in `<git common dir>/info/exclude` on `ws init`, and refuses
   symlinked queue folders or files inside the queue; the queue path itself is resolved, and its
   target must be named `.workstreams`) and has **no rule** for `fd`, `rg`, `tree`, `jq`, `git log/show/diff`, `go test/vet` and `make test/lint`. Those run sandboxed under the
-  default approval policy, so the path denies in the config block apply to them. The first-argument
+  default approval policy, so the sandbox profile in the config block (workspace `.env` denies, read-only credential
+  directories, network limited to the listed domains) applies to them. The first-argument
   forms of the dangerous flags (`fd -x`, `rg --pre`, `go test -exec`) are still forbidden. What
   still slips through the allow rules is listed in the rules header: `git add` with `-p` or a
   pathspec file after its first argument, and `tree --fromfile` (no rule either way).

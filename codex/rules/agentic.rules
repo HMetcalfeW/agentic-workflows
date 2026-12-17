@@ -26,8 +26,9 @@
 #   caught. The git diff/log/show --output and --ext-diff denies are dropped.
 # - No substring or path matching: the Claude denies on .ssh, .aws, .gnupg,
 #   .config/gh and .env arguments, and on jq env/ENV or gh --jq env, have no
-#   equivalent. The filesystem deny list in config.block.toml covers sandboxed
-#   commands only, so it does not apply to anything allowed here.
+#   equivalent. The Codex sandbox in config.block.toml denies only workspace .env
+#   files and makes those four directories read-only (Claude denies reading them),
+#   and only for sandboxed commands, so none of it applies to anything allowed here.
 # - `git branch` is allowed only for --show-current and --list, because a leading
 #   -v, -vv, -a or -r would also allow a later -D (`git branch -v -D x` deletes).
 # - The flag-based asks (go test -cpuprofile, -trace, -outputdir) are not expressible.

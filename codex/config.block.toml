@@ -3,8 +3,13 @@
 # Bootstrap rules:
 # - Insert only when none of these keys exist: default_permissions,
 #   project_doc_fallback_filenames, project_doc_max_bytes, any permissions.agentic.*,
-#   and sandbox_mode (it forces Codex back to the legacy sandbox keys and the
-#   profile below is ignored).
+#   features.network_proxy, and sandbox_mode (it forces Codex back to the legacy
+#   sandbox keys and the profile below is ignored).
+# - A [features] or [permissions] table anywhere in the file makes the dotted keys
+#   below a TOML error (a table defined twice), so bootstrap refuses and leaves the
+#   file alone.
+# - Lines that Codex or you add between the markers (`codex features enable x` writes
+#   features.x = true there) are moved, not dropped, to just below the end marker.
 # - Insert at the TOP of the file, before the first [table] header. The block has
 #   no [table] headers, only top-level keys (dotted keys), so it cannot swallow
 #   keys that follow it. Appending at the end of a file with tables would put
@@ -15,15 +20,26 @@ project_doc_fallback_filenames = ["CLAUDE.md"]
 project_doc_max_bytes = 65536
 
 permissions.agentic.extends = ":workspace"
-permissions.agentic.description = "Workspace sandbox with secret paths denied"
+permissions.agentic.description = "Workspace sandbox; credential dirs read-only, .env files denied"
 
-# Secret directories. deny beats read and write.
-permissions.agentic.filesystem."~/.ssh" = "deny"
-permissions.agentic.filesystem."~/.aws" = "deny"
-permissions.agentic.filesystem."~/.gnupg" = "deny"
-permissions.agentic.filesystem."~/.config/gh" = "deny"
+# Credential directories are readable, not denied, so tools can read their configuration
+# from the sandbox. The "read" entries make these paths read-only. A sandboxed command can
+# read the credential files and reach api.github.com without approval, so it could send
+# them to GitHub (a gist, say); that is the accepted trade-off.
+permissions.agentic.filesystem."~/.ssh" = "read"
+permissions.agentic.filesystem."~/.aws" = "read"
+permissions.agentic.filesystem."~/.gnupg" = "read"
+permissions.agentic.filesystem."~/.config/gh" = "read"
 
-# Env files inside each workspace root.
+# Env files inside each workspace root. deny beats read and write.
 permissions.agentic.filesystem.":workspace_roots"."**/*.env" = "deny"
 permissions.agentic.filesystem.":workspace_roots"."**/.env" = "deny"
 permissions.agentic.filesystem.":workspace_roots"."**/.env.*" = "deny"
+
+# Network access for sandboxed commands, limited to the listed domains: only
+# api.github.com is reachable. git to github.com (SSH or HTTPS) and the AWS APIs are
+# blocked. Codex enforces the domain list only with the network_proxy feature on (off by
+# default); without it, enabled = true opens every host.
+features.network_proxy = true
+permissions.agentic.network.enabled = true
+permissions.agentic.network.domains."api.github.com" = "allow"
