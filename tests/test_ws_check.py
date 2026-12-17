@@ -1,6 +1,7 @@
 """ws check: one test per finding in section 4.10 and per note."""
 import json
 import os
+import shutil
 import unittest
 
 from wsfixture import WsCase, item_text
@@ -174,6 +175,44 @@ class ClaimFindingTests(CheckCase):
         self.sync()
         self.assertIn("claims/alpha: stale claim", self.check(1))
         self.assertIn("may be taken over: `ws takeover alpha`", self.check(1))
+
+    def test_stale_claim_on_an_active_item_is_a_finding(self):
+        for state in ("claimed", "building", "review", "fixing", "ci"):
+            self.add_item("alpha", state=state, owner="agent-a")
+            self.add_claim("alpha")
+            self.age_claim("alpha")
+            self.sync()
+            with self.subTest(state=state):
+                out = self.check(1)
+                self.assertIn("claims/alpha: stale claim", out)
+                self.assertNotIn("note: claims/alpha: stale claim", out)
+            shutil.rmtree(self.path("claims/alpha"))
+
+    def test_stale_claim_on_a_blocked_or_parked_item_is_a_note(self):
+        for state in ("blocked", "staged", "merged"):
+            self.add_item("alpha", state=state, owner="agent-a")
+            self.add_claim("alpha")
+            self.age_claim("alpha")
+            self.sync()
+            with self.subTest(state=state):
+                before = self.snapshot()
+                out = self.check(0)
+                self.assertIn("note: claims/alpha: stale claim on a %s item (" % state, out)
+                self.assertIn("`ws takeover alpha` when you pick it up", out)
+                self.assertIn("Queue consistent", out)
+                self.assertNotIn("problem(s) found", out)
+                self.assertEqual(before, self.snapshot())
+            shutil.rmtree(self.path("claims/alpha"))
+
+    def test_stale_claim_on_a_blocked_item_does_not_hide_a_real_finding(self):
+        self.add_item("alpha", state="blocked", owner="agent-a")
+        self.add_claim("alpha")
+        self.age_claim("alpha")
+        self.add_claim("ghost")
+        self.sync()
+        out = self.check(1)
+        self.assertIn("note: claims/alpha: stale claim on a blocked item", out)
+        self.assertIn("1 problem(s) found", out)
 
     def test_exit_code_counts_every_finding(self):
         self.add_item("alpha", state="building")
