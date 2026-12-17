@@ -121,6 +121,9 @@ jobs:
       - name: HEAD-era migration, retired deny rules
         run: bash .github/ci/setup-tests.sh head-migration
 
+      - name: Dropped git asks are removed from an existing install
+        run: bash .github/ci/setup-tests.sh retired-git-asks
+
       - name: CLAUDE_DIR with .. through a missing directory is refused
         run: bash .github/ci/setup-tests.sh nonexistent-dotdot
 
