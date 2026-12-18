@@ -2,7 +2,7 @@
 
 These apply in every repo; a repo's own CLAUDE.md adds to them.
 
-- Never run `git commit` or `git push`. Stage the work and hand back the commit commands.
+- By default, don't run `git commit` or `git push`: stage the work and hand back the commit commands. When Hunter asks for a PR, or nobody is there to run the handoff, commit (`git commit -S --signoff`), push your own branch and open a draft PR (`gh pr create --draft`) yourself. Never push to `main`, force-push, tag, merge a PR, or approve or dismiss a review.
 - Read before editing, and match the surrounding code's style.
 - Every behaviour change ships with a test. Run the repo's own lint and test gates before saying done.
 - Report what happened: say plainly which tests failed, which steps were skipped and what is unverified.

@@ -14,8 +14,14 @@ file before this one.
 
 ## 1. Non-negotiables
 
-- **Git.** Stage with `git add`. Never commit, push, tag, merge, rebase, or open a pull request.
-  Hunter runs those from the handoff paste block. Sync with main by merge, never rebase.
+- **Git.** By default, stage with `git add` and end with the handoff; Hunter runs the commit, push,
+  and pull request from the paste block. Contribute directly instead (commit, push your own branch,
+  open a draft PR) when the task needs it: Hunter asked for the change as a PR, or nobody is there
+  to run the paste block. Then branch from a fresh `origin/main`, commit with `git commit -S
+  --signoff`, push only the branch you made, and open the PR with `gh pr create --draft`. Never push
+  to `main`, force-push, tag, release, merge a PR, or approve or dismiss a review; Hunter does those.
+  If you cannot sign, push, or reach `gh`, stage and hand off instead. Sync with main by merge,
+  never rebase.
 - **No AI attribution.** No `Co-Authored-By` trailers, no "Generated with" lines, no session links
   in commit messages, PR bodies, or code.
 - **No secrets** in code, tests, docs, logs, or workflow files. If a value looks like a key or
@@ -206,9 +212,13 @@ PASTE BLOCK:
   gh pr create --title "<same line>" --body-file <handoff or PR template file>
 ```
 
+If you contributed directly (section 1), keep the label and write what you did under `PASTE BLOCK:`
+instead of the commands: the commit, the branch, and the draft PR link.
+
 ## 6. Definition of done
 
 Code compiles, lint is clean, the project's test gate passes with coverage reported, positive and
 negative tests exist for the change, every output path is tested, the independent reviewer's
 high-severity findings are resolved or explicitly deferred with Hunter's name on the decision,
-files are staged, and the handoff is written. Nothing is committed.
+files are staged, and the handoff is written. Nothing is committed, unless you contributed directly
+(section 1): then the work is committed and pushed on your own branch and the draft PR is open.
