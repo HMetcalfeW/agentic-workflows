@@ -82,7 +82,9 @@ its own package.
 - Report gates exactly as they ran. If a gate command failed to launch and an equivalent was run
   instead, say "`make test` could not run (<reason>); `go test ./...` passed" rather than "`make
   test` passes". The RAN and COULD NOT RUN sections are a record, not a summary.
-- Do not commit. Do not push. End the turn with the handoff.
+- Do not commit or push, unless the playbook's Git rule lets you contribute directly. Then do it
+  only after the gates pass and the review has no open high findings, and write the result under
+  `PASTE BLOCK:`. End the turn with the handoff.
 
 ## Budget and stopping
 
