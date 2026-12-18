@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  printf '%s\n' \
+    'Usage: codex-test-session --trusted | --check | --help' \
+    '  --trusted  Start a local Codex session from a trusted, secret-free Git worktree root.' \
+    '  --check    Probe local Unix and IPv4 loopback sockets and visibility of the probe process.'
+}
+
+check_capabilities() {
+  exec python3 -I - <<'PY'
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+
+
+def check_socket(family, address):
+    with socket.socket(family, socket.SOCK_STREAM) as server:
+        server.bind(address)
+        server.listen(1)
+        with socket.socket(family, socket.SOCK_STREAM) as client:
+            client.settimeout(2)
+            client.connect(server.getsockname())
+
+
+def check_unix():
+    # A relative socket path stays within the Unix socket path limit under a long TMPDIR.
+    cwd = os.getcwd()
+    with tempfile.TemporaryDirectory(prefix="codex-test-") as directory:
+        os.chdir(directory)
+        try:
+            check_socket(socket.AF_UNIX, "probe.sock")
+        finally:
+            os.chdir(cwd)
+
+
+def check_pid(command, pid):
+    result = subprocess.run(
+        command,
+        check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=2,
+    )
+    if str(pid).encode() not in result.stdout.split():
+        raise OSError("probe process unavailable")
+
+
+def check_ps():
+    pid = os.getpid()
+    check_pid(["ps", "-p", str(pid), "-o", "pid="], pid)
+
+
+def check_pgrep():
+    with subprocess.Popen(
+        [sys.executable, "-I", "-c", "import sys; sys.stdin.buffer.read(1)"],
+        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    ) as child:
+        try:
+            check_pid(["pgrep", "-P", str(os.getpid())], child.pid)
+        finally:
+            child.kill()
+
+
+failed = False
+for label, check in (
+    ("Unix socket", check_unix),
+    ("IPv4 loopback", lambda: check_socket(socket.AF_INET, ("127.0.0.1", 0))),
+    ("ps", check_ps),
+    ("pgrep", check_pgrep),
+):
+    try:
+        check()
+    except (OSError, subprocess.SubprocessError):
+        print(f"FAIL {label}")
+        failed = True
+    else:
+        print(f"OK {label}")
+if failed:
+    print("Required capabilities are unavailable. Stop before running tests in this context.")
+raise SystemExit(int(failed))
+PY
+}
+
+if [ "$#" -ne 1 ]; then usage >&2; exit 2; fi
+case "$1" in
+  -h|--help) usage; exit 0 ;;
+  --check) check_capabilities ;;
+  --trusted) ;;
+  *) usage >&2; exit 2 ;;
+esac
+
+cd -P .
+root=$PWD
+# In the root, --show-prefix contributes only a blank line after "true".
+if ! location=$(git rev-parse --is-inside-work-tree --show-prefix 2>/dev/null) || [ "$location" != true ]; then
+  printf '%s\n' 'Run --trusted from the root of a trusted, secret-free Git worktree.' >&2
+  exit 2
+fi
+
+if ! command -v codex >/dev/null 2>&1; then
+  printf '%s\n' 'codex is required on PATH.' >&2
+  exit 127
+fi
+
+printf '%s\n' \
+  "Starting a local Codex test session in $root." \
+  'This session uses workspace-write with on-request approvals. It does not inherit the' \
+  '.env denies, credential directory rules, or network domain list from the agentic profile.' \
+  'Use this session only in a trusted, secret-free test worktree.' >&2
+
+prompt='Wait for the user to specify the tests to run. Before any test suite, request one-time
+approval to run ~/.local/bin/codex-test-session --check for Unix sockets, IPv4 loopback, ps and pgrep.
+Stop if approval is declined or the check fails. For requested tests that need host access,
+request approval for the specific test command. Set umask 022 in the test child only.
+Run only tests the user requests. Only let a gate publish its test status if the user requests it.
+Do not commit, push, or merge.'
+exec codex --no-daemon --sandbox workspace-write --ask-for-approval on-request -C "$root" "$prompt"

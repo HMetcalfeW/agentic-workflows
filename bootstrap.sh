@@ -437,6 +437,7 @@ plan_codex() {
   done
   [ -e "$REPO/codex/rules/agentic.rules" ] && add_copy "$REPO/codex/rules/agentic.rules" "$CODEX_DIR/rules/agentic.rules" 644
   [ -e "$REPO/codex/hooks/strip-attribution" ] && add_copy "$REPO/codex/hooks/strip-attribution" "$CODEX_DIR/hooks/strip-attribution" 755
+  [ -e "$REPO/bin/codex-test-session" ] && add_copy "$REPO/bin/codex-test-session" "$HOME/.local/bin/codex-test-session" 755
   return 0
 }
 
