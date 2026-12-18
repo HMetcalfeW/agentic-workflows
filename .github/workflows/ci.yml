@@ -21,7 +21,7 @@ jobs:
 
       - name: shellcheck
         run: |
-          shellcheck -s bash bootstrap.sh scripts/*.sh .github/ci/*.sh shell/agentic.sh
+          shellcheck -s bash bootstrap.sh scripts/*.sh .github/ci/*.sh shell/agentic.sh bin/codex-test-session
           shellcheck -s bash codex/tests/*.sh codex/hooks/strip-attribution codex/git-hooks/_dispatch
 
       - name: Generated Codex agents and skills are current
@@ -181,6 +181,9 @@ jobs:
       - name: Codex - CODEX_HOME is honoured
         run: bash .github/ci/setup-tests.sh codex-home
 
+      - name: Codex - local test session opt-in and capability probe
+        run: bash .github/ci/setup-tests.sh codex-test-session
+
       - name: ws - installed as a copy in ~/.local/bin, with and without Codex
         run: bash .github/ci/setup-tests.sh ws-install
 
@@ -190,7 +193,7 @@ jobs:
         if: runner.os == 'macOS'
         env:
           BASH_UNDER_TEST: /bin/bash
-        run: bash .github/ci/setup-tests.sh codex-fresh codex-existing-config
+        run: bash .github/ci/setup-tests.sh codex-fresh codex-existing-config codex-test-session
 
       - name: ws install under /bin/bash (3.2 on macOS)
         if: runner.os == 'macOS'

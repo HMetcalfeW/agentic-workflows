@@ -19,6 +19,7 @@ alike (see [Setup](setup.md#what-bootstrap-changes)).
 | `~/.codex/rules/agentic.rules` | `codex/rules/agentic.rules` | **Copy**, mode 644. The command policy. |
 | `~/.codex/hooks/strip-attribution` | `codex/hooks/strip-attribution` | **Copy**, mode 755. A PreToolUse hook. |
 | `~/.local/bin/ws` | `bin/ws` | **Copy**, mode 755. The work-queue tool the `workstream` skill runs. Installed with or without Codex. |
+| `~/.local/bin/codex-test-session` | `bin/codex-test-session` | **Copy**, mode 755. Starts a local test session only when you run it with `--trusted`. |
 | `~/.codex/hooks.json` | `codex/hooks/hooks.fragment.json` | Merged. Your own hooks stay. |
 | `~/.codex/config.toml` | `codex/config.block.toml` | One marker block at the top of the file. |
 | `~/.codex/git-hooks/` and global `core.hooksPath` | `codex/git-hooks/` | Only with `./bootstrap.sh --git-hooks`. A copy. See [Git hooks](#git-hooks-opt-in). |
@@ -36,6 +37,8 @@ nothing to change touches nothing. After you update the hook, the rules or `bin/
 `./bootstrap.sh` again. `scripts/doctor.sh` FAILs when a copy is missing, is a link, differs from
 the repo, or (the hook and `ws`) is not executable, and tells you to run `./bootstrap.sh`. The
 skills, agents and `AGENTS.md` stay links, so `git pull` updates them.
+The test launcher is also a copy. Bootstrap updates it and doctor checks that it matches and is
+executable.
 
 The config block sets `default_permissions = "agentic"`, which extends Codex's `:workspace` sandbox
 and denies `.env` files in the workspace. `~/.ssh`, `~/.aws`, `~/.gnupg` and `~/.config/gh` are
@@ -61,6 +64,39 @@ Bootstrap leaves `config.toml` alone, and warns, if the file does not parse, if 
 `features.network_proxy` or `permissions.agentic`, or if the markers are unpaired. It needs a Python with `tomllib` (3.11 or
 later) to edit the file. Anything it replaces is backed up under
 `~/.claude/agentic-backups/<timestamp>/home/`.
+
+## Local test sessions
+
+On macOS, Codex 0.178.0 can keep an approved command inside the sandbox when the `agentic` profile
+denies workspace files. Test gates that use local sockets or inspect processes can fail in that
+session. For a trusted, secret-free Git worktree, run the launcher from a local terminal at the
+worktree root. Install or update it with `./bootstrap.sh --no-brew --skip-claude-install` from this
+repository, then use the installed copy for each new test session.
+
+```bash
+cd /path/to/trusted-test-worktree
+~/.local/bin/codex-test-session --trusted
+```
+
+The launcher starts a fresh Codex CLI with `--no-daemon`, the standard `workspace-write` sandbox
+and `on-request` approvals. The startup warning lists the protections specific to the `agentic`
+profile that this session loses, including workspace `.env` exclusions, credential-directory
+rules and the network domain list. Keep secrets out of the test worktree and the launcher's
+environment. The same Codex rules, hooks and project instructions still apply. Use a Codex version
+that supports `--no-daemon`. Organization policy and any sandbox imposed by the parent process can
+still limit the session.
+
+Request the tests you want in the session. Its initial prompt asks Codex to request one-time
+approval for `~/.local/bin/codex-test-session --check` first. The probe uses Python 3 to check a
+temporary Unix socket, an IPv4 socket bound to `127.0.0.1`, and `ps` and `pgrep` visibility for its
+own processes. It prints only capability status and cleans up the temporary socket and child
+process. Stop if approval is declined or any capability fails. Review any separate request for
+host access to run the specific gate. The prompt instructs Codex to set `umask 022` in the test
+child and publish gate status updates only at your request.
+
+To return to the default profile, exit the test session and run `codex` as usual. For local
+rollback, remove `~/.local/bin/codex-test-session`. A later bootstrap with Codex enabled
+installs it again. The launcher makes no configuration changes.
 
 ## Generated files
 

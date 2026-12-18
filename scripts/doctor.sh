@@ -289,6 +289,7 @@ check_codex_links() {
   done
   check_copy "codex rules" "$d/rules/agentic.rules" "$REPO/codex/rules/agentic.rules" plain
   check_copy "codex hook strip-attribution" "$d/hooks/strip-attribution" "$REPO/codex/hooks/strip-attribution" exec
+  check_copy "codex-test-session" "$HOME/.local/bin/codex-test-session" "$REPO/bin/codex-test-session" exec
 }
 
 check_codex_generated() {

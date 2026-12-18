@@ -9,7 +9,7 @@
 #          repo-spellings hardlinks rc-safety permission-shapes brew-bundle negative
 #          shell-source codex-fresh codex-existing-config codex-config-conflict
 #          codex-config-invalid codex-no-python codex-githooks codex-doctor codex-drift
-#          codex-guard codex-off codex-home ws-install
+#          codex-guard codex-off codex-home codex-test-session ws-install
 # Set BASH_UNDER_TEST=/bin/bash to run bootstrap.sh and doctor.sh under that bash (3.2 on macOS).
 # Runs on BSD and GNU userland (macOS and Ubuntu runners).
 set -euo pipefail
@@ -955,6 +955,7 @@ assert_codex_links() {
   [ "$(find "$HOME/.agents/skills" "$d/agents" -type l | wc -l | tr -d ' ')" -ge 2 ] || fail "expected Codex skill and agent links"
   assert_copy_of "$d/rules/agentic.rules" "$REPO/codex/rules/agentic.rules" 644
   assert_copy_of "$d/hooks/strip-attribution" "$REPO/codex/hooks/strip-attribution" 755
+  assert_copy_of "$HOME/.local/bin/codex-test-session" "$REPO/bin/codex-test-session" 755
 }
 
 # assert_copy_of <installed> <source> <mode>: a regular file (not a link) with the source's content
@@ -1930,6 +1931,7 @@ case_codex_off() {
   [ ! -e "$HOME/.codex" ] || fail "bootstrap created ~/.codex without codex"
   [ ! -e "$HOME/.agents" ] || fail "bootstrap created ~/.agents without codex"
   [ ! -e "$HOME/.gitconfig" ] || fail "bootstrap wrote .gitconfig without codex"
+  [ ! -e "$HOME/.local/bin/codex-test-session" ] || fail "bootstrap installed codex-test-session without codex"
   doctor --skip-tools
   expect_rc 0 "doctor without codex"
   expect_out "codex not on PATH: skipping codex checks" "doctor without codex"
@@ -1942,6 +1944,7 @@ case_codex_off() {
   [ ! -e "$HOME/.codex" ] || fail "--no-codex still created ~/.codex"
   [ ! -e "$HOME/.agents" ] || fail "--no-codex still created ~/.agents"
   [ ! -e "$HOME/.gitconfig" ] || fail "--no-codex still wrote .gitconfig"
+  [ ! -e "$HOME/.local/bin/codex-test-session" ] || fail "--no-codex still installed codex-test-session"
   if grep -F 'codex not found' "$OUT" >/dev/null; then fail "--no-codex printed the codex-not-found line"; fi
 
   echo "-- --git-hooks without codex installed does nothing either"
@@ -1959,6 +1962,100 @@ case_codex_off() {
   expect_out "--git-hooks" "bootstrap -h"
   expect_out "CODEX_HOME" "bootstrap -h"
   if grep -F -- '--no-git-hooks' "$OUT" >/dev/null; then fail "bootstrap -h still documents --no-git-hooks"; fi
+}
+
+case_codex_test_session() {
+  local installed root label
+  local launcher=()
+  codex_sandbox
+  installed="$HOME/.local/bin/codex-test-session"
+  launcher=("$installed")
+  if [ -n "${BASH_UNDER_TEST:-}" ]; then launcher=("$BASH_UNDER_TEST" "$installed"); fi
+  bootstrap
+  expect_rc 0 "bootstrap with Codex"
+  assert_copy_of "$installed" "$REPO/bin/codex-test-session" 755
+  doctor --skip-tools
+  expect_rc 0 "doctor with the launcher"
+  expect_out "ok    codex-test-session" "doctor with the launcher"
+  snapshot "$HOME" > "$SB/installed-before"
+
+  export TEST_CODEX_CALL="$SB/codex-call"
+  cat > "$SB/bin/codex" <<'STUB'
+#!/bin/sh
+printf '%s\n' "$#" "$1" "$2" "$3" "$4" "$5" "$6" "$7" > "$TEST_CODEX_CALL"
+printf '%s\n' "$8" > "$TEST_CODEX_CALL.prompt"
+printf 'Codex working directory: %s\n' "$(pwd -P)"
+printf 'Codex umask: %s\n' "$(umask)"
+exit 23
+STUB
+
+  echo "-- help, invalid arguments and untrusted launches never invoke Codex"
+  run "${launcher[@]}" --help
+  expect_rc 0 "launcher --help"
+  run "${launcher[@]}"
+  expect_rc 2 "launcher without opt-in"
+  run "${launcher[@]}" --trusted --sandbox workspace-write
+  expect_rc 2 "launcher with extra arguments"
+  cd "$SB"
+  run "${launcher[@]}" --trusted
+  expect_rc 2 "launcher outside a Git worktree"
+  git init --quiet --bare "$SB/bare"
+  cd "$SB/bare"
+  run "${launcher[@]}" --trusted
+  expect_rc 2 "launcher in a bare repository"
+  root="$SB/trusted worktree"
+  git init --quiet "$root"
+  mkdir "$root/subdir"
+  cd "$root/subdir"
+  run "${launcher[@]}" --trusted
+  expect_rc 2 "launcher in a worktree subdirectory"
+  [ ! -e "$TEST_CODEX_CALL" ] || fail "launcher invoked Codex without valid opt-in and location"
+
+  echo "-- trusted launch warns and passes fixed arguments to the CLI"
+  cd "$root"
+  (umask 077; run "${launcher[@]}" --trusted; expect_rc 23 "trusted Codex launch")
+  [ "$(head -n 1 "$OUT")" = "Starting a local Codex test session in $root." ] || fail "missing warning before Codex launch"
+  expect_out ".env denies, credential directory rules, or network domain list" "trusted launch warning"
+  expect_out "Codex working directory: $root" "trusted launch working directory"
+  expect_out "Codex umask: 0077" "trusted launch inherited umask"
+  printf '%s\n' 8 --no-daemon --sandbox workspace-write --ask-for-approval on-request -C "$root" > "$SB/expected-call"
+  diff -u "$SB/expected-call" "$TEST_CODEX_CALL" || fail "launcher passed unexpected Codex arguments"
+  grep -qF 'approval to run ~/.local/bin/codex-test-session --check' "$TEST_CODEX_CALL.prompt" || fail "launcher prompt omits the approval check"
+  grep -qF 'Set umask 022 in the test child only.' "$TEST_CODEX_CALL.prompt" || fail "launcher prompt omits the child umask"
+  grep -qF 'Only let a gate publish its test status if the user requests it.' "$TEST_CODEX_CALL.prompt" || fail "launcher prompt permits unsolicited status updates"
+  grep -qF 'Do not commit, push, or merge.' "$TEST_CODEX_CALL.prompt" || fail "launcher prompt omits test-only scope"
+
+  echo "-- check reports local capabilities without starting the CLI"
+  rm "$TEST_CODEX_CALL"
+  mkdir "$SB/probe"
+  export TMPDIR="$SB/probe"
+  run "${launcher[@]}" --check
+  for label in 'Unix socket' 'IPv4 loopback' ps pgrep; do
+    grep -qEx "(OK|FAIL) $label" "$OUT" || fail "missing status for $label"
+  done
+  if grep -q '^FAIL ' "$OUT"; then
+    [ "${GITHUB_ACTIONS:-}" != true ] || fail "required capabilities are unavailable on the CI runner"
+    expect_rc 1 "capability probe on a restricted host"
+    printf 'Capabilities unavailable to this local test run:\n'
+    grep '^FAIL ' "$OUT"
+  else
+    expect_rc 0 "capability probe on a host with normal access"
+  fi
+
+  export TEST_PS_RAN="$SB/ps-ran"
+  # shellcheck disable=SC2016  # the ps stub expands TEST_PS_RAN
+  printf '%s\n' '#!/bin/sh' ': > "$TEST_PS_RAN"' 'echo "process output must stay private" >&2' 'exit 1' > "$SB/bin/ps"
+  chmod +x "$SB/bin/ps"
+  run "${launcher[@]}" --check
+  expect_rc 1 "capability probe with ps denied"
+  [ -e "$TEST_PS_RAN" ] || fail "capability probe did not run the ps stub"
+  expect_out 'FAIL ps' "capability probe with ps denied"
+  expect_out 'Stop before running tests in this context.' "capability probe with ps denied"
+  if grep -qF 'process output must stay private' "$OUT"; then fail "capability probe printed process output"; fi
+  [ ! -e "$TEST_CODEX_CALL" ] || fail "capability probe invoked Codex"
+  [ -z "$(find "$TMPDIR" -mindepth 1 -print)" ] || fail "capability probe left temporary files"
+  snapshot "$HOME" > "$SB/installed-after"
+  diff -u "$SB/installed-before" "$SB/installed-after" || fail "launcher changed the installed settings"
 }
 
 # CODEX_HOME replaces ~/.codex in bootstrap and doctor, and in the command written to hooks.json
@@ -2209,7 +2306,7 @@ if [ "$1" = all ]; then
     repo-guards invalid-settings head-migration retired-git-asks nonexistent-dotdot repo-spellings hardlinks rc-safety \
     permission-shapes brew-bundle negative shell-source codex-fresh codex-existing-config \
     codex-config-conflict codex-config-invalid codex-no-python codex-githooks codex-doctor \
-    codex-drift codex-guard codex-off codex-home ws-install
+    codex-drift codex-guard codex-off codex-home codex-test-session ws-install
 fi
 for c in "$@"; do
   case "$c" in
@@ -2245,6 +2342,7 @@ for c in "$@"; do
     codex-guard) (case_codex_guard) ;;
     codex-off) (case_codex_off) ;;
     codex-home) (case_codex_home) ;;
+    codex-test-session) (case_codex_test_session) ;;
     ws-install) (case_ws_install) ;;
     *) echo "unknown case: $c" >&2; exit 2 ;;
   esac
