@@ -7,13 +7,15 @@ Code instance. For real isolation, turn on Claude Code's sandbox.
 
 ## What it does
 
-Allow: mostly read-only commands.
+Allow: mostly read-only commands, and two read-tier hub tools.
 
 - `git status`, `diff`, `log`, `show`, the listing forms of `git branch`, `git worktree list`
 - `ls`, `rg`, `fd`, `tree`, `jq`
 - `gh pr view`, `list`, `diff`, `checks`, and `gh issue view`
 - `git add`
 - `ws`, the work-queue command, with any arguments (see [The `ws` command](#the-ws-command))
+- `mcp__hub__discover_tools` and `mcp__hub__call_read`, the read tier of the mcp-hub MCP server
+  (see [The hub tools](#the-hub-tools))
 - `go test` and `go vet`, with arguments
 - `make test` and `make lint`, with no arguments only, because arguments can override variables and
   run commands
@@ -67,6 +69,27 @@ allowed command runs outside the sandbox, so those bounds are the only limit the
 match the command name `ws`, not a file, so any program named `ws` earlier on PATH would run without
 a prompt; `scripts/doctor.sh` (without `--skip-tools`) FAILs when `command -v ws` is not the
 installed copy at `~/.local/bin/ws`.
+
+## The hub tools
+
+With mcp-hub registered as the MCP server `hub` in meta mode, it exposes four tools. The allow list
+names two, `mcp__hub__discover_tools` and `mcp__hub__call_read`, and the `scout`, `reviewer`,
+`verifier` and `builder` agents list them. `mcp__hub__call_write` and `mcp__hub__call_destructive` are
+deliberately unlisted: they are not auto-allowed, they prompt in default mode, the classifier decides
+under auto mode, and no agent is given them (an agent without the tool cannot call it).
+`tests/test_agent_tools.py` fails if any `mcp__hub` entry in an agent's `tools:` line or in `allow`,
+`ask` or `deny` is anything but one of the two read tools, and if a `*` appears in a `tools:` entry
+or an `mcp__` rule.
+
+The limit is that this policy cannot see inside the hub. `call_write` and `call_destructive` reach
+every write-tier or destructive-tier tool on every server registered with the hub. A tool with no
+annotation counts as write, and as destructive when its name contains a destructive verb.
+`call_read` runs any tool the hub classes as read. The hub decides that from each server's own
+annotations plus hash-pinned `read_only_overrides` in the user's hub config. A repo-local
+`.mcp-hub.toml` cannot define overrides, but its servers are classed by their own annotations. So
+"read" is decided by the hub and its servers, not by this file. The hub also has its own policy in
+the user's hub config (allow, ask and deny per tier and per server), a second gate this file does not
+control.
 
 ## Limits
 
@@ -139,3 +162,7 @@ flag, and `git branch --delete --force x` is a force delete, so the long form st
 `git branch -d -f x` is the same force delete and is not caught. There is no Codex rule for `checkout`,
 `restore`, `rebase`, `merge` or `git worktree remove`/`prune`, so they follow the default approval
 policy.
+
+The hub rules above apply to Claude Code only. Codex agents carry no tool list, so a Codex session
+that registers the hub gets all four hub tools in every agent. Limit them in the user's
+`~/.codex/config.toml`.

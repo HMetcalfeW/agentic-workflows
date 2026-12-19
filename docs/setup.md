@@ -190,7 +190,8 @@ step runs `codex-fresh` and `codex-existing-config` under `/bin/bash` too, so th
 covered by bash 3.2. The `codex-*` cases use a stub `codex` and their own throwaway home, never
 your `~/.codex`, `~/.agents` or `~/.gitconfig`.
 
-A separate `ws` job runs the tool's own tests, `python3 -m unittest discover -s tests`, on Linux
+A separate `ws` job runs the tool's own tests and the agent and policy checks in
+`tests/test_agent_tools.py`, `python3 -m unittest discover -s tests`, on Linux
 with Python 3.9 and the current 3.x, and on macOS with the current 3.x and the system Python. The
 `ws-install` bootstrap case checks the copy: a fresh install, backup of a file or link already in
 the way, no pickup of an edit to `bin/ws` until bootstrap runs again, and a no-op rerun.

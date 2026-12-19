@@ -3,7 +3,7 @@ name: reviewer
 description: "Independent reviewer for a diff or an area needing judgment: correctness, tests, standards, security, operability. Receives code and the plan, never the author's summary. Reports findings in the playbook shape and fixes nothing."
 model: opus
 effort: high
-tools: Read, Grep, Glob, Bash
+tools: Read, Grep, Glob, Bash, mcp__hub__discover_tools, mcp__hub__call_read
 skills:
   - playbook   # when installed as a plugin, this may need the namespaced form agentic-workflows:playbook; verify on first run
 ---
