@@ -40,8 +40,12 @@ BOARD_ORDER = ("claimed", "building", "review", "fixing", "ci", "staged", "merge
                "queued", "installed", "verified", "done")
 BEGIN = "<!-- ws:board:begin - generated from items/ by ws; change items with ws, not this table -->"
 END = "<!-- ws:board:end -->"
-HEADER = "| id | Workstream | State | Owner | Branch / PR | Depends on | Next step |"
-SEPARATOR = "|---|---|---|---|---|---|---|"
+HEADER = "| id | Workstream | State | Priority | Size | Owner | Branch / PR | Depends on | Next step |"
+SEPARATOR = "|---|---|---|---|---|---|---|---|---|"
+# the layout before the Priority and Size columns, kept to tell an older board from a hand-edited one
+OLD_HEADER = "| id | Workstream | State | Owner | Branch / PR | Depends on | Next step |"
+OLD_SEPARATOR = "|---|---|---|---|---|---|---|"
+FIELD_VALUES = {"size": ("S", "M", "L", "XL"), "priority": ("P1", "P2", "P3")}
 INVALID_TITLE = "(front matter does not parse; run ws check)"
 CELL_LIMIT = 240
 README = """# Workstream queue (local, never committed)
@@ -55,6 +59,26 @@ Every agent session working on this repo shares this folder. It is managed by `w
 - `archive/`: finished items, moved by `ws archive`.
 - `artifacts/<id>/`: anything an item needs to keep.
 - `ws.json` (optional): `{"ttl_minutes": 60}`.
+
+## Size and priority
+
+Both are optional front-matter fields. Set them with `ws new --size S --priority P2` or
+`ws set ID size=M priority=P1`; `ws set ID size=` clears one. `ws ready` is sorted by priority, then
+size; an unset value sorts after the set ones, so P1 with no size comes before P2 S. Ties keep the
+board order.
+
+Size:
+
+- S: under about an hour of agent work, one small PR.
+- M: a few hours, one PR with tests.
+- L: about a day, or several PRs.
+- XL: a milestone or spike that needs a plan first.
+
+Priority:
+
+- P1: next, because something is broken or misleading now, or it unblocks other items.
+- P2: planned work.
+- P3: later, or a spike.
 
 ## Repo policy
 
@@ -255,6 +279,28 @@ def require_one_line(key, value):
         die(2, "the value of %s must be one line" % key)
 
 
+def check_field(key, value):
+    """Returns the stored (upper-case) form of a size or priority, "" to clear it; refuses others."""
+    given = (value or "").strip()
+    allowed = FIELD_VALUES[key]
+    if given and (not given.isascii() or given.upper() not in allowed):
+        die(2, "invalid %s %r: use %s, or leave it empty to clear it" % (key, given, ", ".join(allowed)))
+    return given.upper()
+
+
+def field_value(item, key):
+    """An item's size or priority when it is one of the allowed values, else "" (unset)."""
+    value = item.get(key)
+    return value if value in FIELD_VALUES[key] else ""
+
+
+def field_rank(item, key):
+    """Sort position of an item's size or priority: the first allowed value first, unset last."""
+    allowed = FIELD_VALUES[key]
+    value = field_value(item, key)
+    return allowed.index(value) if value else len(allowed)
+
+
 def log_text(base, message):
     return base + (": " + one_line(message) if message else "")
 
@@ -448,6 +494,8 @@ def item_template(iid, title, state, deps, fields, who, message):
              "branch:" + (" " + fields["branch"] if fields.get("branch") else ""),
              "worktree:", "pr:", "depends_on: " + fmt_list(deps),
              "plan:" + (" " + fields["plan"] if fields.get("plan") else ""),
+             "size:" + (" " + fields["size"] if fields.get("size") else ""),
+             "priority:" + (" " + fields["priority"] if fields.get("priority") else ""),
              "updated: " + now, "---"]
     for head, key in (("Goal", "goal"), ("Next step", "next"), ("Acceptance", "acceptance")):
         lines.append("## " + head)
@@ -892,18 +940,28 @@ def cell(text):
     return text or "—"
 
 
-def board_row(item):
-    if not item.parsed:
-        return "| %s | %s | invalid | — | — | — | — |" % (cell(item.stem), INVALID_TITLE)
-    cells = [item.stem, item.get("title"), item.state(), item.get("owner"),
-             item.get("pr") or item.get("branch"), ", ".join(item.deps()), next_cell(item)]
+def board_row(item, old=False):
+    if item.parsed:
+        cells = [item.stem, item.get("title"), item.state(), item.get("priority"), item.get("size"),
+                 item.get("owner"), item.get("pr") or item.get("branch"), ", ".join(item.deps()),
+                 next_cell(item)]
+    else:
+        cells = [item.stem, INVALID_TITLE, "invalid"] + [""] * 6
+    if old:
+        del cells[3:5]
     return "| " + " | ".join(cell(c) for c in cells) + " |"
 
 
-def generate_region(items):
+def generate_region(items, old=False):
+    """The board region; old=True gives the layout from before the Priority and Size columns."""
     ordered = sorted((it for it in items.values() if it.valid_stem),
                      key=lambda it: (rank(it), it.stem))
-    return [BEGIN, HEADER, SEPARATOR] + [board_row(it) for it in ordered] + [END]
+    head = [BEGIN, OLD_HEADER, OLD_SEPARATOR] if old else [BEGIN, HEADER, SEPARATOR]
+    return head + [board_row(it, old) for it in ordered] + [END]
+
+
+def is_old_region(lines):
+    return len(lines) > 1 and lines[1] == OLD_HEADER
 
 
 def region_text(lines):
@@ -1157,7 +1215,9 @@ def warn_discard(ctx):
     if board.span is None:
         return
     current = board.lines[board.span[0]:board.span[1] + 1]
-    expected = generate_region(ctx.items)
+    # a board from before the Priority and Size columns is regenerated without a word, unless
+    # it also holds a hand edit, which is judged against the layout it was written in
+    expected = generate_region(ctx.items, old=is_old_region(current))
     if current == expected:
         return
     gone = collections.Counter(current) - collections.Counter(expected)
@@ -1324,7 +1384,8 @@ def act_new(ctx):
     if not title:
         die(2, "--title must not be empty")
     fields = {"branch": a.branch, "plan": a.plan, "goal": read_arg(a.goal or ""),
-              "next": read_arg(a.next or ""), "acceptance": read_arg(a.acceptance or "")}
+              "next": read_arg(a.next or ""), "acceptance": read_arg(a.acceptance or ""),
+              "size": check_field("size", a.size), "priority": check_field("priority", a.priority)}
     for key in ("branch", "plan"):
         require_one_line("--" + key, fields[key])
     text = item_template(a.id, title, a.state or "queued", deps, fields, ctx.me, a.message)
@@ -1448,6 +1509,8 @@ def parse_assignments(pairs):
         key, value = match.group(1), match.group(2).strip()
         if key in ("id", "state", "updated"):
             die(2, "%s cannot be changed with `ws set`" % key)
+        if key.lower() in FIELD_VALUES and key not in FIELD_VALUES:
+            die(2, "the key is %s, in lower case, not %s" % (key.lower(), key))
         require_one_line(key, value)
         out[key] = value
     return out
@@ -1461,6 +1524,9 @@ def act_set(ctx):
         deps = parse_ids(changes["depends_on"])
         check_dep_ids(ctx, deps, a.id)
         changes["depends_on"] = fmt_list(deps)
+    for key in FIELD_VALUES:
+        if key in changes:
+            changes[key] = check_field(key, changes[key])
     require_parsed(item)
     claim = require_owner_if_claimed(ctx, a.id)
     if claim is not None and "owner" in changes:
@@ -1652,8 +1718,12 @@ def sorted_items(ctx):
     return sorted(ctx.items.values(), key=lambda it: (rank(it), it.stem))
 
 
+def ready_key(item):
+    return field_rank(item, "priority"), field_rank(item, "size")
+
+
 def act_ready(ctx):
-    rows, notes = [], []
+    ready, notes = [], []
     for item in sorted_items(ctx):
         if not item.parsed or item.state() != "queued" or item.stem in ctx.claims:
             continue
@@ -1662,7 +1732,9 @@ def act_ready(ctx):
             if dep not in ctx.items and dep not in ctx.archived:
                 notes.append("note: %s depends on unknown id %s" % (item.stem, dep))
         if not blockers:
-            rows.append("%s  %s" % (item.stem, item.get("title")))
+            ready.append(item)
+    # sorted is stable, so items alike in priority and size keep the board order
+    rows = ["%s  %s" % (it.stem, it.get("title")) for it in sorted(ready, key=ready_key)]
     ctx.out.extend(rows or ["nothing ready"])
     ctx.out.extend(notes)
 
@@ -1692,12 +1764,12 @@ def act_list(ctx):
             continue
         live, idle = claim_summary(ctx, item) if item.parsed else ("-", "-")
         title = item.get("title") if item.parsed else INVALID_TITLE
-        rows.append([item.stem, state, item.get("owner") or "-", live, idle,
-                     item.get("updated") or "-", title])
+        rows.append([item.stem, state, item.get("priority") or "-", item.get("size") or "-",
+                     item.get("owner") or "-", live, idle, item.get("updated") or "-", title])
     ctx.out.append("queue: %s" % ctx.q.path)
-    widths = [max(len(r[i]) for r in rows) for i in range(6)] if rows else []
+    widths = [max(len(r[i]) for r in rows) for i in range(8)] if rows else []
     for row in rows:
-        ctx.out.append("  ".join(row[i].ljust(widths[i]) for i in range(6)) + "  " + row[6])
+        ctx.out.append("  ".join(row[i].ljust(widths[i]) for i in range(8)) + "  " + row[8])
 
 
 def show_claim(ctx, item, iid):
@@ -1730,7 +1802,8 @@ def act_show(ctx):
         ctx.out.append("invalid: %s" % item.err)
         show_claim(ctx, None, iid)
         return
-    ctx.out.extend(("%s: %s" % (k, v)).rstrip() for k, v in item.fm.items())
+    shown = list(item.fm.items()) + [(k, "") for k in FIELD_VALUES if k not in item.fm]
+    ctx.out.extend(("%s: %s" % (k, v)).rstrip() for k, v in shown)
     show_claim(ctx, item, iid)
     for dep in item.deps():
         found = ctx.items.get(dep)
@@ -1798,7 +1871,7 @@ def check_items(ctx, found):
             cyc[0], " -> ".join(cyc), cyc[0]))
 
 
-def check_board(ctx, found):
+def check_board(ctx, found, notes):
     board = ctx.board
     if board.state == "link":
         found.append("BOARD.md: is a symlink; replace it with a real file")
@@ -1808,8 +1881,15 @@ def check_board(ctx, found):
         found.append("BOARD.md: no single generated region; run `ws adopt`")
     elif board.state == "missing":
         found.append("BOARD.md: missing; run `ws board`")
-    elif board.lines[board.span[0]:board.span[1] + 1] != generate_region(ctx.items):
-        found.append("BOARD.md: hand-edited or stale; run `ws board`")
+    else:
+        region = board.lines[board.span[0]:board.span[1] + 1]
+        if region == generate_region(ctx.items):
+            return
+        if region == generate_region(ctx.items, old=True):
+            notes.append("note: BOARD.md has the older columns, without priority and size; any "
+                         "ws change or `ws board` regenerates it")
+        else:
+            found.append("BOARD.md: hand-edited or stale; run `ws board`")
 
 
 def check_claims(ctx, found, notes):
@@ -1857,15 +1937,32 @@ def leftover_tmp(ctx):
     return names
 
 
+def check_fields(ctx, notes):
+    """Notes on size and priority: queued items that lack one, and values that are not allowed."""
+    parsed = [i for i in ctx.items.values() if i.parsed]
+    unset = [i for i in parsed if i.state() == "queued" and not all(i.get(k) for k in FIELD_VALUES)]
+    if unset:
+        notes.append("note: %d queued item(s) have no priority or no size; set them with "
+                     "`ws set ID priority=P2 size=M`" % len(unset))
+    odd = sorted("%s %s %r" % (i.stem, k, i.get(k)) for i in parsed for k in FIELD_VALUES
+                 if i.get(k) and i.get(k) not in FIELD_VALUES[k])
+    if odd:
+        notes.append("note: not an allowed size or priority: %s; fix with `ws set ID priority=P2 "
+                     "size=M` (sizes %s; priorities %s)" % (
+                         ", ".join(odd), ", ".join(FIELD_VALUES["size"]),
+                         ", ".join(FIELD_VALUES["priority"])))
+
+
 def act_check(ctx):
     found, notes = [], []
     check_items(ctx, found)
-    check_board(ctx, found)
+    check_board(ctx, found, notes)
     check_claims(ctx, found, notes)
     done = sorted(i.stem for i in ctx.items.values() if i.parsed and i.state() in FINISHED
                   and i.stem not in ctx.claims)
     if done:
         notes.append("note: %d finished item(s) can be archived: %s" % (len(done), ", ".join(done)))
+    check_fields(ctx, notes)
     if ctx.q.unknown_keys:
         notes.append("note: unknown key(s) in ws.json: %s" % ", ".join(ctx.q.unknown_keys))
     if leftover_tmp(ctx):
@@ -2390,6 +2487,8 @@ def setup_new(p):
     p.add_argument("--depends", metavar="ID[,ID...]")
     for flag in ("plan", "branch", "goal", "acceptance"):
         p.add_argument("--" + flag, metavar="TEXT")
+    p.add_argument("--size", metavar="|".join(FIELD_VALUES["size"]))
+    p.add_argument("--priority", metavar="|".join(FIELD_VALUES["priority"]))
     add_text(p, "m", "next")
 
 

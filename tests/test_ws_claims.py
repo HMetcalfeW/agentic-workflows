@@ -39,7 +39,7 @@ class ClaimTests(ClaimBase):
         self.assertTrue(self.exists("claims/alpha/heartbeat"))
         self.assertEqual((self.fm("alpha", "owner"), self.fm("alpha", "state")), ("agent-a", "claimed"))
         self.assertTrue(self.log_lines()[-1].endswith("agent-a: claimed"))
-        self.assertIn("| alpha | Title of alpha | claimed | agent-a |", self.read("BOARD.md"))
+        self.assertIn("| alpha | Title of alpha | claimed | — | — | agent-a |", self.read("BOARD.md"))
 
     def test_claim_by_the_owner_again_is_a_no_op(self):
         self.ok("claim", "alpha")
@@ -200,7 +200,7 @@ class StateTests(ClaimBase):
         self.ok("state", "alpha", "review", "-m", "PR #70 opened", "--next", "Grade PR #70")
         self.assertTrue(self.log_lines()[-1].endswith("state claimed -> review: PR #70 opened"))
         self.assertIn("## Next step\nGrade PR #70\n## Acceptance", self.item("alpha"))
-        self.assertIn("| review | agent-a | — | — | Grade PR #70 |", self.read("BOARD.md"))
+        self.assertIn("| review | — | — | agent-a | — | — | Grade PR #70 |", self.read("BOARD.md"))
 
     def test_same_state_is_a_no_op(self):
         self.ok("claim", "alpha")
@@ -243,7 +243,7 @@ class HandoverTests(ClaimBase):
         self.assertEqual((self.fm("alpha", "owner"), self.fm("alpha", "state")), ("agent-b", "fixing"))
         self.assertTrue(self.log_lines()[-1].endswith(
             "agent-a: handed over to agent-b; state claimed -> fixing: see PR"))
-        self.assertIn("| alpha | Title of alpha | fixing | agent-b | — | — | Fix two findings |",
+        self.assertIn("| alpha | Title of alpha | fixing | — | — | agent-b | — | — | Fix two findings |",
                       self.read("BOARD.md"))
 
     def test_the_receivers_first_command_binds_its_session(self):
@@ -353,7 +353,7 @@ class TakeoverTests(ClaimBase):
         self.assertIn("agent-b: took over from agent-a (stale: ", last)
         self.assertIn("idle ", last)
         self.assertTrue(last.endswith("): continuing"))
-        self.assertIn("| building | agent-b |", self.read("BOARD.md"))
+        self.assertIn("| building | — | — | agent-b |", self.read("BOARD.md"))
 
     def test_forced_takeover_of_a_live_claim_logs_the_reason(self):
         self.ok("claim", "alpha")
