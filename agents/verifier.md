@@ -3,7 +3,7 @@ name: verifier
 description: "Confirms or refutes specific claims about code with evidence: reads the code, reproduces cheaply in the scratchpad when possible, and reports each finding as Confirmed, Refuted, or Plausible with file:line. Never fixes."
 model: sonnet
 effort: medium
-tools: Read, Grep, Glob, Bash
+tools: Read, Grep, Glob, Bash, mcp__hub__discover_tools, mcp__hub__call_read
 skills:
   - playbook   # when installed as a plugin, this may need the namespaced form agentic-workflows:playbook; verify on first run
 ---

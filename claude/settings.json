@@ -64,7 +64,9 @@
       "Bash(go vet)",
       "Bash(go vet *)",
       "Bash(ws)",
-      "Bash(ws *)"
+      "Bash(ws *)",
+      "mcp__hub__discover_tools",
+      "mcp__hub__call_read"
     ],
     "ask": [
       "Bash(git commit*)",
