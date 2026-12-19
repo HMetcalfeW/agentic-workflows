@@ -43,7 +43,7 @@ class RaceTests(ConcurrencyCase):
         item = self.item("alpha")
         self.assertEqual(len([ln for ln in item.split("\n") if ln.startswith("- ") and ln.endswith(": claimed")]), 1)
         self.assertIn("%s: claimed" % winner, item)
-        self.assertIn("| alpha | Title of alpha | claimed | %s |" % winner, self.read("BOARD.md"))
+        self.assertIn("| alpha | Title of alpha | claimed | — | — | %s |" % winner, self.read("BOARD.md"))
         for code, _, err in results:
             if code == 3:
                 self.assertIn("held by %s" % winner, err)

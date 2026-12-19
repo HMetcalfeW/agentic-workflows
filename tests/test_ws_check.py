@@ -24,7 +24,7 @@ class CleanQueueTests(CheckCase):
 
     def test_populated_queue_is_consistent(self):
         self.add_item("alpha", state="building", owner="agent-a")
-        self.add_item("beta", depends_on="[alpha]")
+        self.add_item("beta", depends_on="[alpha]", size="M", priority="P2")
         self.add_item("gamma", state="merged")
         self.add_claim("alpha", kind="ws")
         self.sync()

@@ -204,14 +204,14 @@ class NewTests(WsCase):
         self.assertIn("items/alpha.md: created", result.out)
         lines = self.item("alpha").split("\n")
         self.assertEqual(lines[0], "---")
-        self.assertEqual(lines[1:10], ["id: alpha", "title: Alpha thing", "state: queued", "owner:",
+        self.assertEqual(lines[1:12], ["id: alpha", "title: Alpha thing", "state: queued", "owner:",
                                        "branch: feat/alpha", "worktree:", "pr:", "depends_on: []",
-                                       "plan: docs/p.md"])
-        self.assertTrue(lines[10].startswith("updated: 20"))
-        self.assertEqual(lines[11:], ["---", "## Goal", "Make alpha", "## Next step", "Start it",
+                                       "plan: docs/p.md", "size:", "priority:"])
+        self.assertTrue(lines[12].startswith("updated: 20"))
+        self.assertEqual(lines[13:], ["---", "## Goal", "Make alpha", "## Next step", "Start it",
                                       "## Acceptance", "It works", "## Log", lines[-2], ""])
         self.assertRegex(lines[-2], r"^- \d{4}-\d\d-\d\d \d\d:\d\d agent-a: created$")
-        self.assertIn("| alpha | Alpha thing | queued | — | feat/alpha | — | Start it |", self.read("BOARD.md"))
+        self.assertIn("| alpha | Alpha thing | queued | — | — | — | feat/alpha | — | Start it |", self.read("BOARD.md"))
 
     def test_new_with_state_depends_and_message(self):
         self.add_item("alpha")
@@ -377,8 +377,8 @@ class ReadyListShowTests(WsCase):
         self.assertNotIn("done", out)
         self.assertIn("iota", out)
         self.assertRegex(out, r"iota\s+invalid")
-        self.assertRegex(out, r"theta\s+queued\s+-\s+(live|unknown|STALE)")
-        self.assertRegex(out, r"alpha\s+merged\s+-\s+-\s+-")
+        self.assertRegex(out, r"theta\s+queued\s+-\s+-\s+-\s+(live|unknown|STALE)")
+        self.assertRegex(out, r"alpha\s+merged\s+-\s+-\s+-\s+-\s+-")
 
     def test_list_filters(self):
         self.assertRegex(self.ok("list", "--all").out, r"eta\s+done")
@@ -418,7 +418,7 @@ class BoardTests(WsCase):
         text = self.read("BOARD.md")
         self.assertTrue(text.startswith("# Board\n\n<!-- ws:board:begin"))
         lines = text.split("\n")
-        self.assertEqual(lines[3:5], [wsfixture_header(), "|---|---|---|---|---|---|---|"])
+        self.assertEqual(lines[3:5], [wsfixture_header(), "|---|---|---|---|---|---|---|---|---|"])
         self.assertEqual(lines[5], "<!-- ws:board:end -->")
 
     def test_rows_ordering_cells_and_escaping(self):
@@ -432,9 +432,9 @@ class BoardTests(WsCase):
         rows = [ln for ln in self.read("BOARD.md").split("\n") if ln.startswith("| ") and "---" not in ln][1:]
         self.assertEqual([r.split(" | ")[0][2:] for r in rows],
                          ["b-build", "a-queued", "f-dep", "c-done", "d-weird", "e-bad"])
-        self.assertEqual(rows[1], "| a-queued | Q \\| pipe | queued | — | #16 | — | Do the thing. |")
+        self.assertEqual(rows[1], "| a-queued | Q \\| pipe | queued | — | — | — | #16 | — | Do the thing. |")
         self.assertIn("| a-queued, b-build | First para still first |", rows[2])
-        self.assertEqual(rows[5], "| e-bad | (front matter does not parse; run ws check) | invalid | — | — | — | — |")
+        self.assertEqual(rows[5], "| e-bad | (front matter does not parse; run ws check) | invalid | — | — | — | — | — | — |")
 
     def test_long_next_step_is_cut_at_a_word(self):
         words = " ".join("word%03d" % i for i in range(80))
@@ -488,7 +488,7 @@ class BoardTests(WsCase):
 
 
 def wsfixture_header():
-    return "| id | Workstream | State | Owner | Branch / PR | Depends on | Next step |"
+    return "| id | Workstream | State | Priority | Size | Owner | Branch / PR | Depends on | Next step |"
 
 
 class ArchiveTests(WsCase):
