@@ -254,7 +254,7 @@ class RealProbeTests(LivenessCase):
         self.add_claim("alpha")
         real_path = os.environ.get("PATH", "")
         result = self.ok("list", env={"PATH": real_path})
-        self.assertRegex(result.out, r"alpha\s+building\s+agent-a\s+(live|STALE|unknown)")
+        self.assertRegex(result.out, r"alpha\s+building\s+-\s+-\s+agent-a\s+(live|STALE|unknown)")
         self.ok("show", "alpha", env={"PATH": real_path})
 
 

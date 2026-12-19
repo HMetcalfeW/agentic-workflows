@@ -37,17 +37,26 @@ ws show alpha
 
 - `ws check` first: it reports what is inconsistent, read-only. Exit 1 means problems; read them
   before you add to them.
-- `ws ready` lists queued items with no claim whose dependencies have landed. `ws list` shows every
-  open item with its owner and whether the claim is live. `ws show ID` shows one item, its claim,
-  its dependencies and the last log lines.
+- `ws ready` lists queued items with no claim whose dependencies have landed, sorted by priority,
+  then size; an unset value sorts after the set ones, so P1 with no size comes before P2 S.
+  `ws list` shows every open item with its priority, size, owner and whether the claim is live.
+  `ws show ID` shows one item, its claim, its dependencies and the last log lines.
 - A new piece of work gets an item first:
 
 ```
 ws new alpha --title "Short title" --goal "What done looks like" --as claude-a
-ws new beta --title "Follow-up" --depends alpha --as claude-a
+ws new beta --title "Follow-up" --depends alpha --size M --priority P2 --as claude-a
 ```
 
-An item with unmet dependencies is not ready. Claiming it anyway only warns, so check `ws ready`.
+- `--size` (`S`, `M`, `L`, `XL`) and `--priority` (`P1`, `P2`, `P3`, P1 most urgent) are optional,
+  accepted in any case and stored upper-case. Change them with
+  `ws set beta size=L priority=P1 --as claude-a`; an empty value (`size=`) clears one. Any other
+  value is refused with exit 2. Key names are lower-case: `Size=` is refused.
+  - Size: `S` under about an hour of agent work, one small PR; `M` a few hours, one PR with tests;
+    `L` about a day, or several PRs; `XL` a milestone or spike that needs a plan first.
+  - Priority: `P1` next, because something is broken or misleading now, or it unblocks other items;
+    `P2` planned work; `P3` later, or a spike.
+- An item with unmet dependencies is not ready. Claiming it anyway only warns, so check `ws ready`.
 
 ## 2. Claim, then work in your own worktree
 
@@ -80,7 +89,8 @@ ws heartbeat --as claude-a
 
 - `-m` adds detail to the log line a state change writes; `--next` replaces the Next step in the
   same write. `ws log` adds a note; `ws next` replaces only the Next step.
-- Use `ws set` for front-matter fields such as `pr` or `branch`, never for `state` or `owner`.
+- Use `ws set` for front-matter fields such as `pr`, `branch`, `size` or `priority`, never for
+  `state` or `owner`.
 - A long silent stretch is fine: any `ws` command on the item, and activity in its worktree, keeps
   the claim live. `ws heartbeat` does only that.
 

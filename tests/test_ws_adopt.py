@@ -179,7 +179,7 @@ class BellhopShapeTests(AdoptCase):
         self.assertTrue(board.endswith("\n".join(lines[12:])))
         self.assertEqual(board.count("ws:board:begin"), 1)
         self.assertIn("| zeta | Zeta row only | queued |", board)
-        self.assertIn("| beta | Beta feature | blocked | — | — | alpha | Waits on alpha |", board)
+        self.assertIn("| beta | Beta feature | blocked | — | — | — | — | alpha | Waits on alpha |", board)
         self.assertEqual(self.fm("beta", "state"), "blocked")
         self.assertEqual(self.item("beta"), self.before["beta.md"])
         self.assertIn("## Next step\nEpsilon next step text\n", self.item("epsilon"))
@@ -245,7 +245,7 @@ class BellhopShapeTests(AdoptCase):
     def test_hand_made_claims_survive_in_every_shape(self):
         self.apply("--prefer", "item")
         out = self.ok("list").out
-        self.assertRegex(out, r"alpha\s+building\s+agent-a\s+(live|unknown)")
+        self.assertRegex(out, r"alpha\s+building\s+-\s+-\s+agent-a\s+(live|unknown)")
         shown = self.ok("show", "beta").out
         self.assertIn("Codex relay session (started Monday)", shown)
         self.assertIn("hand-made claim", shown)
@@ -332,7 +332,7 @@ class DrydockShapeTests(AdoptCase):
         self.assertTrue(board.endswith("\n".join(original[10:])))
         for row in ("| 1 | Something found | open |", "| x | y |"):
             self.assertIn(row, board)
-        self.assertIn("| m5-ghost | m5-ghost | queued | — | — | — | Row with no item |", board)
+        self.assertIn("| m5-ghost | m5-ghost | queued | — | — | — | — | — | Row with no item |", board)
         self.assertEqual(len([ln for ln in board.split("\n") if ln.startswith("| m")]), 7)
 
     def test_the_adopted_queue_works(self):
@@ -340,7 +340,9 @@ class DrydockShapeTests(AdoptCase):
         self.assertEqual(self.ws("adopt").out, "nothing to adopt\n")
         self.assertEqual(self.ok("board", as_name=None).out, "BOARD.md: up to date\n")
         self.ok("log", "m2-api", "adopted and logging")
-        self.assertEqual(self.ws("check", as_name=None).out, "Queue consistent: 7 items, 2 claims\n")
+        self.assertEqual(self.ws("check", as_name=None).out,
+                         "note: 3 queued item(s) have no priority or no size; set them with "
+                         "`ws set ID priority=P2 size=M`\nQueue consistent: 7 items, 2 claims\n")
         shown = self.ok("show", "m1-core").out
         self.assertIn("Codex session on M1, started Monday, still going", shown)
 
