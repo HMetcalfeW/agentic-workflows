@@ -111,25 +111,37 @@ python3 scripts/gen-codex.py --check  # write nothing; exit 1 if they differ fro
 `--check` is the drift test. `scripts/doctor.sh` runs it and fails if the generated files are
 stale. Two files drive the script:
 
-- `codex/tiers.json` maps each Claude tier to a Codex model and each role to a tier and a reasoning
-  effort. A role's tier must match the `model:` in its `agents/<role>.md`.
-- `codex/substitutions.json` lists the text rewrites applied to the skills (`Opus` becomes a model
-  name, `dispatch` becomes `spawn`, scratchpad becomes a temp directory, and so on). A rule that
-  stops matching fails the run, so a source edit cannot silently drop a rewrite.
+- `codex/tiers.json` defines one Codex model pin per family and one effort minimum per role.
+  Architecture, core design, research and review share the Astra pin. Architecture requires
+  `xhigh`, and core design, research and review require at least `high`. The Claude tier recorded
+  for a role must match the `model:` in its `agents/<role>.md`.
+- `codex/substitutions.json` lists the text rewrites applied to the skills. Role-specific rewrites
+  use the same model and effort as the generated agent files. A rule that stops matching fails the
+  run, so a source edit cannot silently drop a rewrite.
 
-### Tiers
+### Role routing
 
-| Role | Claude tier | Codex model | Effort |
-|---|---|---|---|
-| `architect` | Fable | `gpt-6.2-astra` | high |
-| `reviewer` | Opus | `gpt-6.2-astra` | high |
-| `builder` | Sonnet | `gpt-6.2-sol` | high |
-| `verifier` | Sonnet | `gpt-6.2-sol` | medium |
-| `scout` | Haiku | `gpt-6-luna` | low |
-| `checker` | Haiku | `gpt-6-luna` | low |
+The generated [Playbook](../codex/skills/playbook/SKILL.md#roles-and-tiers) shows the stored model
+pins and minimum efforts for the six roles. Use the architect for architecture, design trade-offs
+with Hunter, and hard escalations. For core design and research, use a fresh `default` agent with
+a scoped brief and the newest eligible Astra model from the live catalog at `high` or above.
+Reserve the reviewer for independent review. The builder implements and tests a package, and the
+verifier checks specific claims. The scout compares code and conventions across files. The checker
+runs fixed gates and reports the results. For a concise evidence summary or mechanical lookup, use
+a fresh `default` agent with a scoped brief and the newest eligible Luna model from the live
+catalog at `xhigh` or above.
 
-Codex has no model above `gpt-6.2-astra`, so Fable and Opus share it. The model names come from
-`codex debug models`. Change them in `codex/tiers.json` and regenerate.
+Before each delegation, check the live model catalog exposed by the session
+(`list_agent_models` when available). Use the newest available generation in the assigned family,
+ignoring entries marked previous or legacy. The stored pin sets the minimum generation in that
+family. Apply both the role's effort minimum and the model's minimum. All delegations require at
+least `high`, and Luna and Terra require at least `xhigh`.
+
+Use a named role only when its effective model ID and effort pass those checks. For an unavailable
+role, a stale pin or an intentional override, use a fresh `default` agent with the exact current
+model ID from the catalog, an explicit supported effort and the role's brief. If the catalog or
+tool cannot confirm or select the required model and effort, report that delegation as blocked and
+continue independent work. To refresh the stored pins, update `codex/tiers.json` and regenerate.
 
 ## Attribution stripping
 
@@ -263,8 +275,8 @@ control. Read these before relying on it.
 - Read-only agents are instruction-only. A custom agent inherits the parent session's sandbox, so
   `scout`, `checker`, `verifier` and `reviewer` can write if they ignore their instructions. The
   playbook tells the orchestrator to run `git status --short` after each one returns.
-- The `builder` agent file pins its model, so escalating to a stronger model spawns a `default`
-  agent with the builder brief instead.
+- Named agents can pin their model and effort. Use the [role routing](#role-routing) override
+  procedure for escalations.
 - The ten Claude plugins in `claude/settings.json` and the `evals/` suite have no Codex equivalent.
 
 The full list with examples is the header of `codex/rules/agentic.rules`. The Claude side is in

@@ -1,5 +1,5 @@
 {
-  "_note": "Rules scripts/gen-codex.py applies to skills/*/SKILL.md (and a few to agents/*.md) to write the Codex copies. Rules run in order. Every rule must match at least once (or exactly `count` times) unless `optional` is true; a rule that stops matching fails the run, so a source edit cannot silently drop a rewrite. Types: literal (exact text, may span wrapped lines), regex (Python re, MULTILINE), remove (literal with empty replacement), role_table (rewrites the Model and Effort cells of the playbook role table from codex/tiers.json). In `replace`, {tier:NAME} is that tier's model, {model:ROLE} and {effort:ROLE} come from tiers.json. `parts` limits a rule to description and/or body (default both). `in` lists targets as skill:NAME or agent:NAME; fnmatch globs allowed. The description frontmatter value goes through the same rules.",
+  "_note": "Rules scripts/gen-codex.py applies to skills/*/SKILL.md (and a few to agents/*.md) to write the Codex copies. Rules run in order. Every rule must match at least once (or exactly `count` times) unless `optional` is true; a rule that stops matching fails the run, so a source edit cannot silently drop a rewrite. Types: literal (exact text, may span wrapped lines), regex (Python re, MULTILINE), remove (literal with empty replacement), role_table (rewrites the Model and Effort cells of the playbook role table from codex/tiers.json). In `replace`, {model:ROLE} and {effort:ROLE} come from tiers.json. {minimum:default}, {minimum:luna} and {minimum:terra} come from the generator's effort policy. `parts` limits a rule to description and/or body (default both). `in` lists targets as skill:NAME or agent:NAME; fnmatch globs allowed. The description frontmatter value goes through the same rules.",
   "frontmatter_keep": ["name", "description"],
   "rules": [
     {
@@ -34,20 +34,20 @@
       "parts": ["body"]
     },
     {
-      "id": "playbook-escalate-note",
-      "why": "Codex agents inherit the parent sandbox, so the Never column is not enforced.",
+      "id": "playbook-routing-policy",
+      "why": "Codex routes by responsibility and sets a minimum effort for every delegation.",
       "type": "literal",
       "in": ["skill:playbook"],
-      "find": "Escalate one tier when a role fails its check twice.",
-      "replace": "Escalate one tier when a role fails its check twice.\n\nCodex limit: custom agents inherit the parent session's sandbox, so the Never column is\nenforced by instruction only. After a `scout`, `checker`, `verifier` or `reviewer` returns, run\n`git status --short` and report any change it made."
+      "find": "Hunter's rule: Opus and Fable for design, research and review; Sonnet for implementation; Haiku\nonly for narrow, checkable work. Escalate one tier when a role fails its check twice.",
+      "replace": "Use the architect for architecture, implementation plans, design trade-offs with Hunter, and hard escalations. Use the current Astra model with at least `{effort:reviewer}` for standalone core design or research in a fresh `default` agent with a scoped brief. Use the reviewer for independent review. Route implementation and targeted verification to the builder and verifier. Use the scout for read-only comparisons and lookups across files. Use the checker for fixed gates. For a concise evidence summary or mechanical lookup, use the current Luna model with at least `{effort:checker}` in a fresh `default` agent with a scoped brief. Scouts and checkers have no approval authority.\n\nCustom agents inherit the parent session's sandbox. The Never column is enforced by instruction. After a `scout`, `checker`, `verifier` or `reviewer` returns, run `git status --short` and report any change it made."
     },
     {
       "id": "playbook-agent-names",
-      "why": "Plugin namespacing does not exist in Codex; agents are TOML files in ~/.codex/agents/.",
+      "why": "Resolve current model generations at dispatch so stale named and explicit pins cannot select older models.",
       "type": "literal",
       "in": ["skill:playbook"],
       "find": "Agent names: when this plugin is installed as a plugin, the agents are `agentic-workflows:scout`,\n`agentic-workflows:verifier`, and so on. When the files are copied loose into `~/.claude/agents/`,\nthe bare names apply. Try the namespaced name first and fall back to the bare one.",
-      "replace": "Agent names: the agents are custom agents in `~/.codex/agents/`, spawned by plain name (`scout`,\n`verifier`, and so on). Ask for one in plain words, for example \"spawn the `verifier` agent with\nthis brief\", and wait for it to finish."
+      "replace": "Before every delegation, check the current session's live model catalog (`list_agent_models` when available). Use the newest generation available in the assigned family and ignore entries marked previous or legacy. Treat the model IDs in the skills and agent definitions as stored pins. Each pin sets the minimum generation for its family. Apply both the role's listed effort minimum and the selected model's minimum. Every Codex delegation requires at least `{minimum:default}`. Luna requires at least `{minimum:luna}` and Terra requires at least `{minimum:terra}`.\n\nSpawn a custom agent by plain role name only after confirming that its effective model ID matches the newest eligible ID and its effort meets both minimums. If the role is unavailable or its model or effort fails the check, spawn a `default` agent with the exact current model ID from the catalog, an explicit supported effort, and the role's brief in a fresh context. Apply the same catalog and effort checks to intentional overrides. If the catalog cannot confirm an eligible current model or the tools cannot select it at the required effort, report the delegation as blocked and continue independent work. A failed spawn leaves those requirements in force.\n\nStart independent agents in parallel. Wait for each agent to finish before using its result, starting dependent work, or ending the turn."
     },
     {
       "id": "playbook-thread-cap",
@@ -59,11 +59,11 @@
     },
     {
       "id": "playbook-escalate-builder",
-      "why": "A custom agent file's model beats a spawn request, so a pinned builder cannot be bumped by asking.",
+      "why": "The architecture lead diagnoses repeat failures and takes material decisions to Hunter. The builder handles implementation.",
       "type": "literal",
       "in": ["skill:playbook"],
-      "find": "the package goes to a builder on the next tier up (Sonnet → Opus) with the\n  full failure history.",
-      "replace": "the package goes to a builder on the next tier up ({tier:sonnet} → {tier:opus}) with the\n  full failure history. The `builder` agent file pins its model, so spawn a `default` agent at that\n  model and give it the builder brief."
+      "find": "the package goes to a builder on the next tier up (Sonnet → Opus) with the\n  full failure history. On a third failure, stop and report to Hunter.",
+      "replace": "send the full failure history to the `architect` to diagnose the cause and decide how to proceed. Bring material product, consent, or architecture trade-offs from the architect to Hunter for a short discussion. If implementation can proceed, give the revised brief to a `builder`. On a third failure, stop retries for the package and have the architect evaluate the final failure before reporting to Hunter. Continue independent packages."
     },
     {
       "id": "implement-main-model",
@@ -83,11 +83,11 @@
     },
     {
       "id": "implement-agent-names",
-      "why": "No plugin namespace in Codex; spawn by plain name.",
+      "why": "Use the Playbook's named role and explicit override rules throughout Implement.",
       "type": "literal",
       "in": ["skill:implement"],
       "find": "Agent names are `agentic-workflows:<role>` as a plugin and `<role>` when installed loose.",
-      "replace": "Spawn each agent by its plain name (\"spawn the `<role>` agent with this brief\") and wait for it."
+      "replace": "Follow the playbook's model and effort rules for every spawn, including fallbacks and overrides. Start independent agents in parallel. Wait for each agent to finish before using its result, starting dependent work, or ending the turn."
     },
     {
       "id": "implement-scout-spawn",
@@ -119,7 +119,7 @@
       "type": "literal",
       "in": ["skill:review"],
       "find": "Dispatch all areas in one message so they\nrun in parallel. Agent names are `agentic-workflows:verifier` as a plugin, `verifier` when installed\nloose; see the playbook.",
-      "replace": "Spawn all areas in one request so\nthey run in parallel, and wait for all of them before compiling. Spawn each agent by its plain\nname, for example \"spawn the `verifier` agent\"; see the playbook."
+      "replace": "Spawn all areas in one request so they run in parallel, and wait for all of them before compiling. Follow the playbook's model and effort rules for each spawn."
     },
     {
       "id": "review-scratch-builds",
@@ -154,45 +154,116 @@
       "replace": "reproduces cheaply in a temp directory outside the repo when possible"
     },
     {
-      "id": "tier-fable",
-      "why": "Tier names become Codex model names from tiers.json.",
-      "type": "regex",
-      "in": ["skill:*"],
-      "find": "\\bFable\\b",
-      "replace": "{tier:fable}"
+      "id": "playbook-peer-verification",
+      "why": "Escalated work still needs independent verification at a sufficient tier.",
+      "type": "literal",
+      "in": ["skill:playbook"],
+      "find": "The verifier's tier is at least the producer's tier. Haiku does not judge Sonnet's work; Sonnet\n  does not judge Opus's.",
+      "replace": "Use a fresh verifier or reviewer at least as capable as the producer. If its named profile is too low, use the explicit override rule with the verifier or reviewer brief."
     },
     {
-      "id": "tier-opus",
-      "why": "Same.",
-      "type": "regex",
-      "in": ["skill:*"],
-      "find": "\\bOpus\\b",
-      "replace": "{tier:opus}"
+      "id": "implement-lead-gate",
+      "why": "Route material decisions to the lead while independent implementation continues.",
+      "type": "literal",
+      "in": ["skill:implement"],
+      "find": "Gate: if any item is marked `needs Hunter`, or the plan changes a public interface, a schema, or a\nCLI flag, show Hunter the plan summary and stop until answered. Otherwise summarize the plan in\nfive lines and proceed.",
+      "replace": "Bring material product, consent, or architecture decisions to the architect for a short discussion with Hunter. Include open items marked `needs Hunter` and changes to a public interface, schema, or CLI flag. Show Hunter the relevant trade-offs, wait on work that depends on his decision, and proceed with independent packages. For routine decisions, summarize the plan in five lines and proceed."
     },
     {
-      "id": "tier-sonnet",
-      "why": "Same.",
-      "type": "regex",
-      "in": ["skill:*"],
-      "find": "\\bSonnet\\b",
-      "replace": "{tier:sonnet}"
+      "id": "implement-check-escalation",
+      "why": "Repeat failures go to the architecture lead for diagnosis.",
+      "type": "literal",
+      "in": ["skill:implement"],
+      "find": "per the playbook escalation rules (one retry, then one tier up, then stop). Cross-package failures\ngo back to the architect.",
+      "replace": "following the playbook's escalation rules. Escalate repeat and cross-package failures to the architect."
     },
     {
-      "id": "tier-haiku",
-      "why": "Same.",
-      "type": "regex",
-      "in": ["skill:*"],
-      "find": "\\bHaiku\\b",
-      "replace": "{tier:haiku}"
+      "id": "implement-budget",
+      "why": "The design gate and escalation rules handle decisions and failures that block a subset of the work.",
+      "type": "literal",
+      "in": ["skill:implement"],
+      "find": "Stop and report if: a package fails three times, the plan needs a decision marked `needs Hunter`,\nthe checker finds the baseline (before your changes) already red, or the run exceeds the budget\nHunter set.",
+      "replace": "After a third failure, stop retries for that package and follow the playbook's escalation rule. Stop the run and report if the checker finds the baseline already red or the run exceeds the budget Hunter set."
     },
     {
-      "id": "dedupe-model-pair",
-      "why": "'gpt-x and gpt-x' reads as a typo; keep one.",
-      "type": "regex",
-      "in": ["skill:*"],
-      "find": "(gpt-[\\w.-]+) and \\1\\b",
-      "replace": "\\1",
-      "optional": true
+      "id": "architect-escalations",
+      "why": "The Codex architect handles lead decisions and escalations.",
+      "type": "literal",
+      "in": ["agent:architect"],
+      "find": "Mark every open decision `needs Hunter` or `architect decided: <why>`.",
+      "replace": "Mark every open decision `needs Hunter` or `architect decided: <why>`. For material product, consent, or architecture decisions and hard escalations, give the orchestrator the concrete options and trade-offs to discuss with Hunter."
+    },
+    {
+      "id": "scout-comparisons",
+      "why": "Codex scouts compare evidence across files and have no approval authority.",
+      "type": "literal",
+      "in": ["agent:scout"],
+      "find": "Every statement cites `path:line`.",
+      "replace": "For comparisons across files, cite each relevant site. Every statement cites `path:line`. Do not approve changes."
+    },
+    {
+      "id": "checker-approval",
+      "why": "A checker reports deterministic evidence.",
+      "type": "literal",
+      "in": ["agent:checker"],
+      "find": "Do not fix, suggest, or edit.",
+      "replace": "Do not fix, suggest, edit, or approve changes."
+    },
+    {
+      "id": "implement-heading-scout",
+      "why": "Use the resolved profile for this role.",
+      "type": "literal",
+      "in": ["skill:implement"],
+      "find": "## 1. Scout (Haiku, parallel)",
+      "replace": "## 1. Scout (`{model:scout}`, {effort:scout}, parallel)"
+    },
+    {
+      "id": "implement-heading-architect",
+      "why": "Use the resolved profile for this role.",
+      "type": "literal",
+      "in": ["skill:implement"],
+      "find": "## 2. Design (Fable `architect`)",
+      "replace": "## 2. Architecture and planning (`architect`, `{model:architect}`, {effort:architect})"
+    },
+    {
+      "id": "implement-heading-builder",
+      "why": "Use the resolved profile for this role.",
+      "type": "literal",
+      "in": ["skill:implement"],
+      "find": "## 3. Build (Sonnet `builder`s)",
+      "replace": "## 3. Build (`builder`s, `{model:builder}`, {effort:builder})"
+    },
+    {
+      "id": "implement-heading-checker",
+      "why": "Use the resolved profile for this role.",
+      "type": "literal",
+      "in": ["skill:implement"],
+      "find": "## 4. Check (Haiku `checker`)",
+      "replace": "## 4. Check (`checker`, `{model:checker}`, {effort:checker})"
+    },
+    {
+      "id": "implement-heading-reviewer",
+      "why": "Use the resolved profile for this role.",
+      "type": "literal",
+      "in": ["skill:implement"],
+      "find": "## 5. Review (Opus `reviewer`, fresh context)",
+      "replace": "## 5. Review (`reviewer`, `{model:reviewer}`, {effort:reviewer}, fresh context)"
+    },
+    {
+      "id": "review-verifier-profile",
+      "why": "Use the resolved verifier profile.",
+      "type": "literal",
+      "in": ["skill:review"],
+      "find": "`verifier` (Sonnet)",
+      "replace": "`verifier` (`{model:verifier}`, {effort:verifier})"
+    },
+    {
+      "id": "review-reviewer-profile",
+      "why": "Use the resolved reviewer profile.",
+      "type": "literal",
+      "in": ["skill:review"],
+      "find": "`reviewer` (Opus)",
+      "replace": "`reviewer` (`{model:reviewer}`, {effort:reviewer})"
     },
     {
       "id": "verb-dispatch-cap",
@@ -229,6 +300,30 @@
       "find": "(?<![\\w./<>$-])/(playbook|implement|review)\\b(?![/.\\w-])",
       "replace": "$\\1",
       "optional": true
+    },
+    {
+      "id": "implement-frame-decisions",
+      "why": "Route non-routine decisions to the architect before discussing them with Hunter.",
+      "type": "literal",
+      "in": ["skill:implement"],
+      "find": "If the\n  idea is materially ambiguous, meaning two readings lead to different code, ask Hunter one batched\n  question now. Otherwise state your assumptions and continue.",
+      "replace": "Bring material product, consent, or architecture ambiguity to the architect. Resolve routine implementation choices, state your assumptions, and continue."
+    },
+    {
+      "id": "implement-small-architect",
+      "why": "A small change can still need a lead decision.",
+      "type": "literal",
+      "in": ["skill:implement"],
+      "find": "skip the\n  architect and parallel builders; one `builder` does it after a `scout` pass. **Large**: run\n  every phase below.",
+      "replace": "use one `builder` after a `scout` pass. Bring in the architect for a material decision or hard escalation. For a **large** change, run every phase below."
+    },
+    {
+      "id": "implement-plan-author",
+      "why": "Make the architect responsible for the implementation plan.",
+      "type": "literal",
+      "in": ["skill:implement"],
+      "find": "Brief the architect with the idea, acceptance checks, the merged map, and the playbook. It writes\n`docs/plans/<slug>.md` containing:",
+      "replace": "Spawn the `architect` with the idea, acceptance checks, the merged map, and the playbook. The `architect` writes `docs/plans/<slug>.md` containing:"
     }
   ]
 }

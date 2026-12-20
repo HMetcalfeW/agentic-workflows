@@ -1,16 +1,16 @@
 ---
 name: implement
-description: "Implement a code change end to end: takes an idea, feature request, bug, new flag, or plan file to tested, independently reviewed, staged code with a handoff, using tiered subagents that follow the playbook. Use for ANY request to add, implement, build, change, fix, refactor, wire up, or ship code in a repository, however small the change looks. Coding requests are done through this skill, never inline."
+description: "Implement and track a code change through tests, independent PR scoring, merge and verified local application, using tiered subagents that follow the playbook. Use for ANY request to add, implement, build, change, fix, refactor, wire up, or ship code in a repository, however small the change looks. Coding requests are done through this skill, never inline."
 argument-hint: "<idea in a sentence> | <path to plan or design doc> | <issue number>"
 user-invocable: true
 ---
 
 # Implement
 
-Carries an idea to staged code. The orchestrator (you, on the main model) plans the run and merges
-results; subagents do the reading, building, checking, and reviewing. The orchestrator never writes
-production code or verifies its own run. Load the `playbook` skill first; every rule below assumes
-it. Agent names are `agentic-workflows:<role>` as a plugin and `<role>` when installed loose.
+The orchestrator (you, on the main model) plans the run and coordinates delivery. Subagents do
+the reading, building, checking, and reviewing. The orchestrator never writes production code or
+verifies its own run. Load the `playbook` skill first; every rule below assumes it.
+Agent names are `agentic-workflows:<role>` as a plugin and `<role>` when installed loose.
 
 ## 0. Frame
 
@@ -63,15 +63,32 @@ go back to the architect.
 
 ## 5. Review (Opus `reviewer`, fresh context)
 
-Brief the reviewer with the diff (`git diff` of staged and unstaged changes), the plan file, and
-the playbook. Not the builders' reports. It returns findings in the playbook format.
-High-severity findings go back to the owning builder; medium and low are listed in the handoff
-for Hunter to decide. One review round; a second only if a high finding's fix touched more than
-its own package.
+Brief the reviewer with all changes intended for the PR, including staged, unstaged and new files,
+plus the plan and playbook. Keep the builders' reports out of the brief. Route confirmed high
+findings and any other required findings to the owning builder. Have an independent reviewer or
+verifier check the fixes and rerun affected gates. Record any permitted deferrals with Hunter's
+decision. Carry the updated diff into PR review.
 
-## 6. Handoff
+## 6. Deliver
 
 - `git add` every file the run changed, and only those. Confirm with `git status --short`.
+- Apply the playbook's Git rule. Stage and hand off the commit, push and PR by default. When
+  authorized to contribute directly, open the draft PR after the gates pass and the local review
+  findings that block a PR are resolved. Keep delivery pending until the remaining steps pass.
+- Once the PR is open, use the review skill and the repo's reviewer requirements to get an
+  independent numeric score for the complete PR diff on its current head. Fix and independently
+  verify every required finding. Rerun affected gates and get a new independent score on the
+  updated full diff. Repeat when the PR head or diff changes and follow the repo's score and CI
+  requirements for the final revision.
+- Have the authorized maintainer or process merge the reviewed PR into `main` once all gates
+  pass. Verify the merge, then apply the merged result locally using the project's normal
+  procedure when authorized. Verify the applied revision. Follow the playbook's definition of
+  done and record the evidence through `ws` when the repo has a queue.
+- Continue authorized work and hand off any step that requires another actor. Identify the pending
+  step and its owner in the handoff. Follow the same delivery checks when resuming after handoff.
+
+## 7. Handoff
+
 - Write the handoff using the playbook's section labels **verbatim and in this order**, each on its
   own line, uppercase, followed by a colon: `BUILT:`, `RAN:`, `COULD NOT RUN:`, `ASSUMPTIONS:`,
   `RISKS AND FOLLOW-UPS:`, `STAGED:`, `PASTE BLOCK:`. Write `none` under a section rather than
@@ -80,9 +97,6 @@ its own package.
 - Report gates exactly as they ran. If a gate command failed to launch and an equivalent was run
   instead, say "`make test` could not run (<reason>); `go test ./...` passed" rather than "`make
   test` passes". The RAN and COULD NOT RUN sections are a record, not a summary.
-- Do not commit or push, unless the playbook's Git rule lets you contribute directly. Then do it
-  only after the gates pass and the review has no open high findings, and write the result under
-  `PASTE BLOCK:`. End the turn with the handoff.
 
 ## Budget and stopping
 

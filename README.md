@@ -38,8 +38,8 @@ In Codex the same skills are `$review`, `$implement` and `$workstream`.
 | Path | What it is |
 |---|---|
 | `skills/playbook/` | Standards, role tiers, the brief shape, verification and handoff formats. Orchestrators load it and agents preload it. |
-| `skills/implement/` | Idea or plan to staged, tested, reviewed code and a handoff with the commit commands. Commits, pushes and opens a draft PR itself only when the task needs it. |
-| `skills/review/` | Diff, PR, branch or tree to a verified outline in `docs/code-review.md`. Never fixes. |
+| `skills/implement/` | Tracks a code change through tests, independent scoring of the complete PR diff, verified fixes, authorized merge into `main`, and verified local application. |
+| `skills/review/` | Records verified findings on a diff, PR, branch or tree in `docs/code-review.md`. For PR delivery, records an independent numeric score on the complete diff for the reviewed head. |
 | `skills/workstream/` | How sessions share a repo: claim an item, work in a worktree, hand over, take over a stale claim, through the `ws` command. |
 | `bin/ws` | The one writer for a repo's local `.workstreams/` queue. Python 3.9+, standard library only. `bootstrap.sh` installs a copy at `~/.local/bin/ws`; tests are in `tests/`. |
 | `agents/` | `scout` and `checker` (Haiku), `builder` and `verifier` (Sonnet), `reviewer` (Opus), `architect` (Fable). |

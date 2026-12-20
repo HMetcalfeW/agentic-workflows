@@ -22,18 +22,33 @@ target. Load the `playbook` skill first (`$playbook`).
 - Build the baseline facts a verifier would otherwise guess at: build and test status on the
   current tree (`checker`), lint count, coverage. One `checker` run, before any verifier starts.
 
+### PR delivery score
+
+When review supplies the playbook's delivery evidence, capture the PR link, current head SHA,
+and complete PR diff against the target branch. Use the repo's required independent reviewer.
+Send the entire diff and the plan and standards to that reviewer. Keep any passing score out
+of the brief. Ask for a numeric score on the full diff, the score's scale, verified findings,
+and an explicit statement if there are no actionable findings. The reviewer who scores the PR
+must be independent of its author.
+
+Partitioned evidence can support the review. The score must come from an independent reviewer
+who assessed the entire PR. Check that the PR still matches the reviewed head and diff before
+using the result. When a fix or branch update changes either, obtain a new independent score on
+the updated full diff and verify the required fixes.
+
 ## 1. Partition
 
 Size the partition by the target, and always spawn at least one agent:
 
 - up to roughly five files: one `verifier` covers everything;
 - larger: two to four disjoint areas by code ownership, not by concern, for example `cmd/`,
-  `pkg/<engine>/`, `pkg/<io>/`, and docs plus CI plus build, one `verifier` (gpt-6.2-sol) each.
+  `pkg/<engine>/`, `pkg/<io>/`, and docs plus CI plus build, one `verifier` (`gpt-6.2-sol`, high)
+  each.
 
 Areas that need judgment rather than confirmation, such as security-sensitive code, public API
-design, or concurrency, get a `reviewer` (gpt-6.2-astra) instead. Spawn all areas in one request so
-they run in parallel, and wait for all of them before compiling. Spawn each agent by its plain name,
-for example "spawn the `verifier` agent"; see the playbook.
+design, or concurrency, get a `reviewer` (`gpt-6.3-astra`, high) instead. Spawn all areas in one
+request so they run in parallel, and wait for all of them before compiling. Follow the playbook's
+model and effort rules for each spawn.
 
 Each brief names the files, the standards to apply, and the checklist:
 
@@ -66,7 +81,9 @@ Merge the reports. Dedupe findings two verifiers reported. Order by severity, th
 `docs/code-review.md` in the repo (untracked; Hunter decides whether it is committed) with:
 
 1. header: date, commit, how the review was produced, environment caveats that affected
-   verification;
+   verification. For PR delivery, include the PR link, reviewed head SHA, reviewer identity and
+   numeric score with its scale. Record verification evidence for required fixes or that no
+   actionable findings remain;
 2. a summary table of counts by area and severity, and the three findings that matter most;
 3. findings by area in the playbook format;
 4. larger improvements that are not single defects;
@@ -79,5 +96,6 @@ If Hunter asked for PR comments, post each finding as an inline comment at its `
 
 ## 4. Report
 
-End the turn with the file path, the counts, the top three findings in plain words, and the
-refuted claims. Offer nothing else. Fix nothing unless Hunter names the items.
+Report the file path, the counts, the top findings in plain words, and the refuted claims.
+For PR delivery, include the reviewed head SHA, reviewer, score, and findings disposition.
+The implement workflow handles fixes and delivery.
