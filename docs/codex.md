@@ -123,11 +123,13 @@ stale. Two files drive the script:
 
 The generated [Playbook](../codex/skills/playbook/SKILL.md#roles-and-tiers) shows the stored model
 pins and minimum efforts for the six roles. Use the architect for architecture, design trade-offs
-with Hunter, and hard escalations. Use the reviewer profile with a scoped brief for core design
-and research, and a fresh reviewer for independent review. The builder implements and tests a
-package, and the verifier checks specific claims. The scout compares code and conventions across
-files. The checker runs fixed gates and reports the results. A scoped brief on the checker model
-can also cover a concise evidence summary or mechanical lookup.
+with Hunter, and hard escalations. For core design and research, use a fresh `default` agent with
+a scoped brief and the newest eligible Astra model from the live catalog at `high` or above.
+Reserve the reviewer for independent review. The builder implements and tests a package, and the
+verifier checks specific claims. The scout compares code and conventions across files. The checker
+runs fixed gates and reports the results. For a concise evidence summary or mechanical lookup, use
+a fresh `default` agent with a scoped brief and the newest eligible Luna model from the live
+catalog at `xhigh` or above.
 
 Before each delegation, check the live model catalog exposed by the session
 (`list_agent_models` when available). Use the newest available generation in the assigned family,
