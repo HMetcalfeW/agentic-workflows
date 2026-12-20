@@ -14,10 +14,10 @@ file before this one.
 
 ## 1. Non-negotiables
 
-- **Git.** By default, stage with `git add` and end with the handoff; Hunter runs the commit, push,
-  and pull request from the paste block. Contribute directly instead (commit, push your own branch,
-  open a draft PR) when the task needs it: Hunter asked for the change as a PR, or nobody is there
-  to run the paste block. Then branch from a fresh `origin/main`, commit with `git commit -S
+- **Git.** By default, stage with `git add` and hand off the commit, push, and pull request to
+  Hunter with the paste block. That handoff leaves delivery pending. Commit, push your own branch,
+  and open a draft PR when Hunter asks for the change as a PR or nobody is there to run the paste
+  block. Then branch from a fresh `origin/main`, commit with `git commit -S
   --signoff`, push only the branch you made, and open the PR with `gh pr create --draft`. Never push
   to `main`, force-push, tag, release, merge a PR, or approve or dismiss a review; Hunter does those.
   If you cannot sign, push, or reach `gh`, stage and hand off instead. Sync with main by merge,
@@ -66,23 +66,39 @@ file before this one.
 
 | Role | Model | Effort | Does | Never does |
 |---|---|---|---|---|
-| `architect` | `gpt-6.2-astra` | high | design, plan, cut work packages, resolve ambiguity | write production code |
-| `scout` | `gpt-6-luna` | low | locate code, map conventions, list call sites with `file:line` | edit, judge, summarize beyond its brief |
+| `architect` | `gpt-6.3-astra` | xhigh | design, plan, cut work packages, resolve ambiguity | write production code |
+| `scout` | `gpt-6.1-terra` | xhigh | locate code, map conventions, list call sites with `file:line` | edit, judge, summarize beyond its brief |
 | `builder` | `gpt-6.2-sol` | high | implement one work package with tests, run that package's tests | touch files outside its package; review itself |
-| `checker` | `gpt-6-luna` | low | run lint, tests, build; return raw failures verbatim | interpret or fix |
-| `verifier` | `gpt-6.2-sol` | medium | confirm or refute one specific claim against the code with evidence | fix anything |
-| `reviewer` | `gpt-6.2-astra` | high | independent review of a diff against this playbook and the plan | see the builders' summaries before the code |
+| `checker` | `gpt-6-luna` | xhigh | run lint, tests, build; return raw failures verbatim | interpret or fix |
+| `verifier` | `gpt-6.2-sol` | high | confirm or refute one specific claim against the code with evidence | fix anything |
+| `reviewer` | `gpt-6.3-astra` | high | independent review of a diff against this playbook and the plan | see the builders' summaries before the code |
 
-Hunter's rule: gpt-6.2-astra for design, research and review; gpt-6.2-sol for implementation;
-gpt-6-luna only for narrow, checkable work. Escalate one tier when a role fails its check twice.
+Use the architect for architecture, design trade-offs with Hunter, and hard escalations. Use the
+current Astra model with at least `high` for core design and research in a fresh `default` agent
+with a scoped brief. Use the reviewer for independent review. Route implementation and targeted
+verification to the builder and verifier. Use the scout for read-only comparisons and lookups across
+files. Use the checker for fixed gates. For a concise evidence summary or mechanical lookup, use the
+current Luna model with at least `xhigh` in a fresh `default` agent with a scoped brief. Scouts and
+checkers have no approval authority.
 
-Codex limit: custom agents inherit the parent session's sandbox, so the Never column is enforced by
-instruction only. After a `scout`, `checker`, `verifier` or `reviewer` returns, run
-`git status --short` and report any change it made.
+Custom agents inherit the parent session's sandbox. The Never column is enforced by instruction.
+After a `scout`, `checker`, `verifier` or `reviewer` returns, run `git status --short` and report
+any change it made.
 
-Agent names: the agents are custom agents in `~/.codex/agents/`, spawned by plain name (`scout`,
-`verifier`, and so on). Ask for one in plain words, for example "spawn the `verifier` agent with
-this brief", and wait for it to finish.
+Before every delegation, check the current session's live model catalog (`list_agent_models` when
+available). Use the newest generation available in the assigned family and ignore entries marked
+previous or legacy. Treat the model IDs in the skills and agent definitions as stored pins. Each pin
+sets the minimum generation for its family. Apply both the role's listed effort minimum and the
+selected model's minimum. Every Codex delegation requires at least `high`. Luna requires at least
+`xhigh` and Terra requires at least `xhigh`.
+
+Spawn a custom agent by plain role name only after confirming that its effective model ID matches
+the newest eligible ID and its effort meets both minimums. If the role is unavailable or its model
+or effort fails the check, spawn a `default` agent with the exact current model ID from the catalog,
+an explicit supported effort, and the role's brief in a fresh context. Apply the same catalog and
+effort checks to intentional overrides. If the catalog cannot confirm an eligible current model or
+the tools cannot select it at the required effort, report the delegation as blocked and continue
+independent work. A failed spawn leaves those requirements in force.
 
 ### When to split work
 
@@ -139,27 +155,27 @@ know it. Write the brief for a competent engineer who has never seen the repo.
 A message that only announces what you are about to do ("sending a single builder", "now running
 the checker") ends the turn if nothing follows it, and in an unattended run nobody is there to say
 "go on". Put a progress note in the same message as the tool call it announces, or skip the note.
-The only messages that may end an orchestrator's turn are a question that genuinely needs Hunter
-(and only when a human is present), the review report, or the handoff. If you notice you have
-written an announcement with no call behind it, make the call.
+End with the requested result or with the specific decision or handoff the work needs. If you
+notice you have written an announcement with no call behind it, make the call.
 
 ### Verification
 
 - Deterministic checks first: compiler, linter, tests, build. A model's opinion never substitutes.
 - The agent that wrote code never reviews it. The reviewer gets the diff, the plan, and this
   playbook, not the author's description of the work.
-- The verifier's tier is at least the producer's tier. gpt-6-luna does not judge gpt-6.2-sol's work;
-  gpt-6.2-sol does not judge gpt-6.2-astra's.
+- Use a fresh verifier or reviewer at least as capable as the producer. If its named profile is too
+  low, use the explicit override rule with the verifier or reviewer brief.
 - Every review claim is marked **Confirmed** (code read, or reproduced with the command shown),
   **Refuted** (why), or **Plausible** (could not verify). Unverified claims do not ship as findings.
 
 ### Escalation
 
 - A builder whose acceptance command fails gets one retry with the raw failure output.
-- On the second failure, the package goes to a builder on the next tier up (gpt-6.2-sol →
-  gpt-6.2-astra) with the full failure history. The `builder` agent file pins its model, so spawn a
-  `default` agent at that model and give it the builder brief. On a third failure, stop and report
-  to Hunter.
+- On the second failure, send the full failure history to the `architect` to diagnose the cause and
+  decide how to proceed. Bring material product, consent, or architecture trade-offs from the
+  architect to Hunter for a short discussion. If implementation can proceed, give the revised brief
+  to a `builder`. On a third failure, stop retries for the package and have the architect evaluate
+  the final failure before reporting to Hunter. Continue independent packages.
 - A checker failure that spans packages (shared file, API change) goes back to the architect, not
   to a builder.
 
@@ -195,7 +211,7 @@ Evidence: one to three sentences
 Direction: one sentence on what a fix involves; do not implement
 ```
 
-## 5. Handoff format (end of every implement run)
+## 5. Handoff format
 
 ```
 BUILT: what exists now that did not before, in plain words
@@ -209,16 +225,38 @@ PASTE BLOCK:
   git checkout -b <type>/<slug>
   git commit -S --signoff -m "<type>(<scope>): <one line>"
   git push -u origin <branch>
-  gh pr create --title "<same line>" --body-file <handoff or PR template file>
+  gh pr create --draft --title "<same line>" --body-file <handoff or PR template file>
 ```
 
-If you contributed directly (section 1), keep the label and write what you did under `PASTE BLOCK:`
-instead of the commands: the commit, the branch, and the draft PR link.
+Once the PR exists, use `PASTE BLOCK:` to record its commit, branch, and link. Include commands
+only for remaining handoff steps. Use `RISKS AND FOLLOW-UPS:` for the delivery status, evidence,
+and any pending step with its owner.
 
-## 6. Definition of done
+## 6. Definition of done for code delivery
 
-Code compiles, lint is clean, the project's test gate passes with coverage reported, positive and
-negative tests exist for the change, every output path is tested, the independent reviewer's
-high-severity findings are resolved or explicitly deferred with Hunter's name on the decision,
-files are staged, and the handoff is written. Nothing is committed, unless you contributed directly
-(section 1): then the work is committed and pushed on your own branch and the draft PR is open.
+Before closing a code change, verify all of the following.
+
+1. The project's lint, test and build gates passed. Report coverage and verify tests cover positive
+   and negative cases and every affected output path.
+2. Each PR was opened and independently scored on its complete diff against `main`. Record the
+   reviewer, numeric score and reviewed head SHA. Use the reviewer, score scale, threshold and
+   checks the repo requires. A local review, test coverage, or a list of findings alone cannot
+   satisfy the PR scoring gate.
+3. Required findings were fixed and the fixes independently verified. Record the fix and
+   verification evidence, or record that there were no actionable findings. Record Hunter's
+   explicit decision for any nonblocking finding he defers and the repo permits deferring.
+   Re-review and rescore the complete PR diff on the current head whenever a fix, branch update
+   or other change makes the reviewed diff stale.
+4. Each PR was merged into `main` through the authorized maintainer or process. Confirm that the
+   merged PR head matches the scored head and record the merge revision. Follow section 1 for Git
+   permissions and respect branch protections.
+5. The merged result was applied locally through the project's normal update or install process.
+   Record the applied revision and the command or other evidence that verifies the local checkout,
+   installation or running version. One local apply can cover several PRs when the evidence
+   shows that the applied revision includes each merge.
+
+Keep code delivery open after staging, local review, opening the PR, or copying an unmerged branch
+locally. A merge awaiting local application or verification also stays open. Carry out authorized
+steps as far as you can and hand over steps that require another actor. For a workstream item,
+record the evidence for each PR through the workstream skill. Research, standalone reviews, and
+delegated work packages can meet their own acceptance criteria independently of code delivery.

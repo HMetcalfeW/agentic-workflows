@@ -18,10 +18,10 @@ board together. A claim stays live while its session shows activity and goes sta
 
 - If `ws` is not found, stop and tell the owner to run `./bootstrap.sh` in the agent-workflows
   clone. Do not recreate the queue by hand.
-- Run `ws where`. It prints the queue folder from any worktree. Read `README.md` in that folder: it
-  holds this repo's own policy (what each state means, who merges, who installs). Where it differs
-  from this skill, it wins. If `ws where` finds no queue, the repo does not use one; a single
-  session does not need one. Run `ws init` only when a second session joins and the owner agrees.
+- Run `ws where`. It prints the queue folder from any worktree. Read `README.md` in that folder for
+  repo policy on states, merge and install responsibilities, and any additional checks. Follow
+  that policy together with the playbook's code delivery requirements. A single session can work
+  without a queue. Run `ws init` only when a second session joins and the owner agrees.
 - Pick one name for this session, `<tool>-<short>`, such as `claude-a` or `codex-b`. Pass it as
   `--as NAME` on every `ws` command that changes anything. Shell state does not carry from one
   command to the next, so do not rely on an exported variable. Never use another session's name.
@@ -69,9 +69,10 @@ ws state alpha building -m "plan agreed" --next "Write the tests" --as claude-a
 - Claim before you touch the item. It sets you as owner and the state to `claimed`.
 - One worktree per item. Record its absolute path and branch in the item right away: liveness and
   cleanup use them. A process working in that worktree counts as activity for the claim.
-- The states, in the order work usually moves: `queued`, `claimed`, `building`, `review`,
-  `fixing`, `ci`, `staged`, `merged`, then a finished state (`installed`, `verified` or `done`).
-  `blocked` parks an item that waits on something. Active states need your claim.
+- Use `building`, `review`, `fixing`, and `ci` for active work. Active states need your claim.
+  Use `staged` while staged code awaits commit, push and PR, and `merged` while merged code awaits
+  local application or verification. Use `blocked` when an item waits on something.
+  `installed`, `verified` and `done` are all finished states.
 - Setting a finished state releases your claim in the same command. You do not release it
   separately.
 
@@ -80,10 +81,10 @@ ws state alpha building -m "plan agreed" --next "Write the tests" --as claude-a
 Every change is one command, so it cannot half apply:
 
 ```
-ws state alpha review -m "PR opened" --next "Wait for review" --as claude-a
+ws state alpha review -m "PR opened" --next "Get an independent score on the full PR diff" --as claude-a
 ws log alpha "CI green on the second run" --as claude-a
-ws next alpha "Merge once the owner approves" --as claude-a
-ws set alpha pr="#70" --as claude-a
+ws next alpha "Ask the authorized maintainer to merge once the final head passes review and CI" --as claude-a
+ws set alpha pr="https://github.com/OWNER/REPO/pull/70" --as claude-a
 ws heartbeat --as claude-a
 ```
 
@@ -99,15 +100,35 @@ ws heartbeat --as claude-a
 ```
 ws handover alpha --to codex-b --state fixing -m "two findings, see the PR" --as claude-a
 ws release alpha -m "parked until beta lands" --as claude-a
-ws state alpha done -m "merged and installed" --as claude-a
 ```
 
 - `handover` moves the claim to the named session in one step. Put what the receiver needs in `-m`
   and `--next`; the receiver's first `ws` command binds its own session.
 - `release` gives the item back to the queue, set to `queued` if it was active. Use it when you
   stop and nobody picks up.
-- Finish the item with a finished state. Archiving is a separate, explicit step, taken once the
-  claim is gone:
+- A research item or other item without code delivery finishes after its own acceptance checks.
+  Acceptance of a delegated package records progress on the parent item. Close a code delivery
+  item only after verifying delivery.
+
+### Close a code delivery item
+
+Use any finished state only after every PR for the item meets the playbook's definition of done.
+Staged or reviewed work, a local copy of an unmerged branch, and a merge awaiting local
+application or verification are intermediate states. Log the next step and who can take it.
+
+For each PR, record the PR link, final scored head SHA, independent reviewer, numeric score and
+scale, and verified fixes or that there were no actionable findings. Record the merge to `main`
+and its revision. After applying the merged result locally, record the applied revision and the
+verification evidence. If one local update covers several PRs, link the same apply evidence from
+each affected item and show that the applied revision includes each PR's merge.
+
+```
+ws log alpha "PR https://github.com/OWNER/REPO/pull/70, head <sha>, reviewer <reviewer>, score <score and scale>, verified fixes <evidence or no actionable findings>" --as claude-a
+ws state alpha merged -m "PR #70 merged into main at <merge SHA>" --next "Apply the merged revision locally and verify it" --as claude-a
+ws state alpha done -m "Applied <local revision>, includes <merge SHA>. Verified with <command and result>" --as claude-a
+```
+
+Archiving is a separate, explicit step after the claim is gone:
 
 ```
 ws check
