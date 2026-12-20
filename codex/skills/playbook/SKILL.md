@@ -73,13 +73,13 @@ file before this one.
 | `verifier` | `gpt-6.2-sol` | high | confirm or refute one specific claim against the code with evidence | fix anything |
 | `reviewer` | `gpt-6.3-astra` | high | independent review of a diff against this playbook and the plan | see the builders' summaries before the code |
 
-Use the architect for architecture, design trade-offs with Hunter, and hard escalations. Use the
-current Astra model with at least `high` for core design and research in a fresh `default` agent
-with a scoped brief. Use the reviewer for independent review. Route implementation and targeted
-verification to the builder and verifier. Use the scout for read-only comparisons and lookups across
-files. Use the checker for fixed gates. For a concise evidence summary or mechanical lookup, use the
-current Luna model with at least `xhigh` in a fresh `default` agent with a scoped brief. Scouts and
-checkers have no approval authority.
+Use the architect for architecture, implementation plans, design trade-offs with Hunter, and hard
+escalations. Use the current Astra model with at least `high` for standalone core design or research
+in a fresh `default` agent with a scoped brief. Use the reviewer for independent review. Route
+implementation and targeted verification to the builder and verifier. Use the scout for read-only
+comparisons and lookups across files. Use the checker for fixed gates. For a concise evidence
+summary or mechanical lookup, use the current Luna model with at least `xhigh` in a fresh `default`
+agent with a scoped brief. Scouts and checkers have no approval authority.
 
 Custom agents inherit the parent session's sandbox. The Never column is enforced by instruction.
 After a `scout`, `checker`, `verifier` or `reviewer` returns, run `git status --short` and report
@@ -99,6 +99,9 @@ an explicit supported effort, and the role's brief in a fresh context. Apply the
 effort checks to intentional overrides. If the catalog cannot confirm an eligible current model or
 the tools cannot select it at the required effort, report the delegation as blocked and continue
 independent work. A failed spawn leaves those requirements in force.
+
+Start independent agents in parallel. Wait for each agent to finish before using its result,
+starting dependent work, or ending the turn.
 
 ### When to split work
 

@@ -11,6 +11,8 @@ The orchestrator (you, the main thread) plans the run and coordinates delivery. 
 reading, building, checking, and reviewing. The orchestrator never writes production code or
 verifies its own run. Load the `playbook` skill first (`$playbook`); every rule below assumes it.
 Follow the playbook's model and effort rules for every spawn, including fallbacks and overrides.
+Start independent agents in parallel. Wait for each agent to finish before using its result,
+starting dependent work, or ending the turn.
 
 ## 0. Frame
 
@@ -31,11 +33,8 @@ on.
 
 ## 2. Architecture and planning (`architect`, `gpt-6.3-astra`, xhigh)
 
-For core design or research, use a fresh `default` agent with the current Astra model, at least
-`high`, and a scoped brief. Use the playbook's catalog check to select the exact model ID.
-
-Brief the architect with the idea, acceptance checks, the merged map, and the playbook. It writes
-`docs/plans/<slug>.md` containing:
+Spawn the `architect` with the idea, acceptance checks, the merged map, and the playbook. The
+`architect` writes `docs/plans/<slug>.md` containing:
 
 - goal and non-goals;
 - design, with the reasoning for choices that were not obvious;

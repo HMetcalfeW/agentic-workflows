@@ -129,7 +129,27 @@ class CodexRoleTests(unittest.TestCase):
             with self.subTest(instruction=instruction):
                 self.assertIn(instruction, playbook)
         implement = " ".join(skill(ROOT, "implement").split())
-        self.assertIn("Use the playbook's catalog check to select the exact model ID", implement)
+        self.assertIn("Follow the playbook's model and effort rules for every spawn, "
+                      "including fallbacks and overrides", implement)
+
+    def test_orchestrators_wait_for_each_agent_and_keep_independent_work_parallel(self):
+        waiting = ("Wait for each agent to finish before using its result, starting dependent "
+                   "work, or ending the turn.")
+        for name in ("playbook", "implement"):
+            with self.subTest(skill=name):
+                text = " ".join(skill(ROOT, name).split())
+                self.assertIn("Start independent agents in parallel.", text)
+                self.assertIn(waiting, text)
+
+    def test_architect_writes_the_plan_and_default_handles_standalone_design(self):
+        implement = skill(ROOT, "implement")
+        planning = re.search(r"(?ms)^## 2\. Architecture and planning\b.*?(?=^## 3\.)", implement)
+        self.assertIsNotNone(planning)
+        text = " ".join(planning.group().split())
+        self.assertIn("The `architect` writes `docs/plans/<slug>.md`", text)
+        self.assertNotIn("`default`", text)
+        playbook = " ".join(skill(ROOT, "playbook").split())
+        self.assertIn("for standalone core design or research in a fresh `default` agent", playbook)
 
     def fixture(self):
         temp = tempfile.TemporaryDirectory()
@@ -210,3 +230,20 @@ class CodexRoleTests(unittest.TestCase):
         result = self.generate(root, policy)
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("agents/builder.md: model is sonnet", result.stderr)
+
+    def test_claude_tier_names_cannot_leak_into_generated_files(self):
+        root, policy = self.fixture()
+        for source, output, tier in (
+            ("skills/review/SKILL.md", "codex/skills/review/SKILL.md", "Opus"),
+            ("skills/review/SKILL.md", "codex/skills/review/SKILL.md", "fable"),
+            ("agents/builder.md", "codex/agents/builder.toml", "Sonnet"),
+            ("agents/builder.md", "codex/agents/builder.toml", "Haiku"),
+        ):
+            with self.subTest(output=output, tier=tier):
+                path = root / source
+                original = path.read_text(encoding="utf-8")
+                path.write_text(original + "\nUse %s here.\n" % tier, encoding="utf-8")
+                result = self.generate(root, policy)
+                path.write_text(original, encoding="utf-8")
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("%s: unexpected Claude tier name %r" % (output, tier), result.stderr)

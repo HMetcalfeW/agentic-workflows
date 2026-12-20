@@ -39,7 +39,7 @@
       "type": "literal",
       "in": ["skill:playbook"],
       "find": "Hunter's rule: Opus and Fable for design, research and review; Sonnet for implementation; Haiku\nonly for narrow, checkable work. Escalate one tier when a role fails its check twice.",
-      "replace": "Use the architect for architecture, design trade-offs with Hunter, and hard escalations. Use the current Astra model with at least `{effort:reviewer}` for core design and research in a fresh `default` agent with a scoped brief. Use the reviewer for independent review. Route implementation and targeted verification to the builder and verifier. Use the scout for read-only comparisons and lookups across files. Use the checker for fixed gates. For a concise evidence summary or mechanical lookup, use the current Luna model with at least `{effort:checker}` in a fresh `default` agent with a scoped brief. Scouts and checkers have no approval authority.\n\nCustom agents inherit the parent session's sandbox. The Never column is enforced by instruction. After a `scout`, `checker`, `verifier` or `reviewer` returns, run `git status --short` and report any change it made."
+      "replace": "Use the architect for architecture, implementation plans, design trade-offs with Hunter, and hard escalations. Use the current Astra model with at least `{effort:reviewer}` for standalone core design or research in a fresh `default` agent with a scoped brief. Use the reviewer for independent review. Route implementation and targeted verification to the builder and verifier. Use the scout for read-only comparisons and lookups across files. Use the checker for fixed gates. For a concise evidence summary or mechanical lookup, use the current Luna model with at least `{effort:checker}` in a fresh `default` agent with a scoped brief. Scouts and checkers have no approval authority.\n\nCustom agents inherit the parent session's sandbox. The Never column is enforced by instruction. After a `scout`, `checker`, `verifier` or `reviewer` returns, run `git status --short` and report any change it made."
     },
     {
       "id": "playbook-agent-names",
@@ -47,7 +47,7 @@
       "type": "literal",
       "in": ["skill:playbook"],
       "find": "Agent names: when this plugin is installed as a plugin, the agents are `agentic-workflows:scout`,\n`agentic-workflows:verifier`, and so on. When the files are copied loose into `~/.claude/agents/`,\nthe bare names apply. Try the namespaced name first and fall back to the bare one.",
-      "replace": "Before every delegation, check the current session's live model catalog (`list_agent_models` when available). Use the newest generation available in the assigned family and ignore entries marked previous or legacy. Treat the model IDs in the skills and agent definitions as stored pins. Each pin sets the minimum generation for its family. Apply both the role's listed effort minimum and the selected model's minimum. Every Codex delegation requires at least `{minimum:default}`. Luna requires at least `{minimum:luna}` and Terra requires at least `{minimum:terra}`.\n\nSpawn a custom agent by plain role name only after confirming that its effective model ID matches the newest eligible ID and its effort meets both minimums. If the role is unavailable or its model or effort fails the check, spawn a `default` agent with the exact current model ID from the catalog, an explicit supported effort, and the role's brief in a fresh context. Apply the same catalog and effort checks to intentional overrides. If the catalog cannot confirm an eligible current model or the tools cannot select it at the required effort, report the delegation as blocked and continue independent work. A failed spawn leaves those requirements in force."
+      "replace": "Before every delegation, check the current session's live model catalog (`list_agent_models` when available). Use the newest generation available in the assigned family and ignore entries marked previous or legacy. Treat the model IDs in the skills and agent definitions as stored pins. Each pin sets the minimum generation for its family. Apply both the role's listed effort minimum and the selected model's minimum. Every Codex delegation requires at least `{minimum:default}`. Luna requires at least `{minimum:luna}` and Terra requires at least `{minimum:terra}`.\n\nSpawn a custom agent by plain role name only after confirming that its effective model ID matches the newest eligible ID and its effort meets both minimums. If the role is unavailable or its model or effort fails the check, spawn a `default` agent with the exact current model ID from the catalog, an explicit supported effort, and the role's brief in a fresh context. Apply the same catalog and effort checks to intentional overrides. If the catalog cannot confirm an eligible current model or the tools cannot select it at the required effort, report the delegation as blocked and continue independent work. A failed spawn leaves those requirements in force.\n\nStart independent agents in parallel. Wait for each agent to finish before using its result, starting dependent work, or ending the turn."
     },
     {
       "id": "playbook-thread-cap",
@@ -87,7 +87,7 @@
       "type": "literal",
       "in": ["skill:implement"],
       "find": "Agent names are `agentic-workflows:<role>` as a plugin and `<role>` when installed loose.",
-      "replace": "Follow the playbook's model and effort rules for every spawn, including fallbacks and overrides."
+      "replace": "Follow the playbook's model and effort rules for every spawn, including fallbacks and overrides. Start independent agents in parallel. Wait for each agent to finish before using its result, starting dependent work, or ending the turn."
     },
     {
       "id": "implement-scout-spawn",
@@ -318,12 +318,12 @@
       "replace": "use one `builder` after a `scout` pass. Bring in the architect for a material decision or hard escalation. For a **large** change, run every phase below."
     },
     {
-      "id": "implement-core-design",
-      "why": "Core design and research use the same model family as architecture with a different effort minimum.",
+      "id": "implement-plan-author",
+      "why": "Make the architect responsible for the implementation plan.",
       "type": "literal",
       "in": ["skill:implement"],
-      "find": "Brief the architect with the idea, acceptance checks, the merged map, and the playbook.",
-      "replace": "For core design or research, use a fresh `default` agent with the current Astra model, at least `{effort:reviewer}`, and a scoped brief. Use the playbook's catalog check to select the exact model ID.\n\nBrief the architect with the idea, acceptance checks, the merged map, and the playbook."
+      "find": "Brief the architect with the idea, acceptance checks, the merged map, and the playbook. It writes\n`docs/plans/<slug>.md` containing:",
+      "replace": "Spawn the `architect` with the idea, acceptance checks, the merged map, and the playbook. The `architect` writes `docs/plans/<slug>.md` containing:"
     }
   ]
 }
