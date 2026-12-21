@@ -68,6 +68,7 @@ file wins for that project. Read the project file before this one.
 | `scout` | Haiku | low | locate code, map conventions, list call sites with `file:line` | edit, judge, summarize beyond its brief |
 | `builder` | Sonnet | high | implement one work package with tests, run that package's tests | touch files outside its package; review itself |
 | `checker` | Haiku | low | run lint, tests, build; return raw failures verbatim | interpret or fix |
+| `runner` | Sonnet | medium | run the PR, CI and queue steps its brief names, return the results | edit files, resolve conflicts, merge a PR, mark one ready, approve |
 | `verifier` | Sonnet | medium | confirm or refute one specific claim against the code with evidence | fix anything |
 | `reviewer` | Opus | high | independent review of a diff against this playbook and the plan | see the builders' summaries before the code |
 
@@ -92,6 +93,26 @@ the bare names apply. Try the namespaced name first and fall back to the bare on
   a review, and verification of built code, are always delegated to a fresh-context agent, even when
   the target is two files. The orchestrator partitions, briefs, and compiles; it never produces the
   evidence it then judges. A small target means one verifier, not zero.
+
+### Context budget
+
+Every request re-sends the whole context, so a long main session pays for its history at each step.
+Keep the orchestrator's context for decisions.
+
+- The main session decides, designs, briefs and inspects renders. The `runner` handles pull request
+  updates and CI watching, with the queue steps that go with them; the main session runs a single
+  `ws` command itself. The `checker` runs the gates. Each returns only the result.
+- Size a work package to finish in about 60 requests. Split a larger one by file ownership. Keep a
+  dependent chain with one agent while it fits in one context, and sequence it only when it does
+  not.
+- At each stage boundary (plan agreed, PR opened, PR merged), write down every decision, its reason
+  and the options rejected, in the plan or with `ws log`. Then tell Hunter it is a good point to
+  compact or start a fresh session, in the same message as the next step, and carry on. The note
+  never ends the turn. A summary keeps what was stated outright and can lose what was only reasoned
+  about.
+- When a finished agent has been idle for more than five minutes, give follow-up work to a fresh
+  agent. Brief it with the plan section, the finished agent's CHANGED list and the raw failure.
+  After that long its cache has expired, so resuming it pays full price for its whole context.
 
 ### Scaled work across sessions
 
@@ -151,6 +172,8 @@ notice you have written an announcement with no call behind it, make the call.
   full failure history. On a third failure, stop and report to Hunter.
 - A checker failure that spans packages (shared file, API change) goes back to the architect, not
   to a builder.
+- Attempts count per package, not per builder. A fresh builder does not reset them, and its brief
+  states the attempt number.
 
 ### Return shapes
 
@@ -173,6 +196,13 @@ Checker:
 ```
 COMMAND: exact command and exit code
 FAILURES: raw output, trimmed to the failing items, nothing paraphrased
+```
+
+Runner:
+```
+DONE: each step with its exact command and result (PR link, head SHA, check conclusions)
+STOPPED AT: the first step that failed or was denied, with its raw output, or none
+STATE: branch, head SHA and `git status --short` at the end
 ```
 
 Verifier and reviewer, per finding:

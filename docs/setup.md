@@ -136,6 +136,20 @@ Skills and agents are symlinks, so edits in this checkout take effect at once an
 the machine. `ws` is the exception: it is a copy, so rerun `./bootstrap.sh` to update it. Machine-specific settings, such as notification hooks, stay in `~/.claude/settings.json`
 and are not committed.
 
+## Compaction limits
+
+Set these by hand. Bootstrap does not manage them.
+
+- `"autoCompactWindow": 280000` in `~/.claude/settings.json`, which compacts near 250k.
+- `model_auto_compact_token_limit = 150000` in `~/.codex/config.toml`, as a top-level key above the
+  first `[table]`. If a Codex session loses the thread, fall back to 200000.
+
+Both values came from replaying December 2026 sessions for cost only. Quality was not measured.
+
+A size saved with `/autocompact` is stored per model and wins over the top-level
+`autoCompactWindow`. In this repo `builder` and `architect` set their own
+`autoCompactWindow: 230000`, which needs Claude Code 2.1.296 or later.
+
 ## Doctor
 
 `scripts/doctor.sh` exits non-zero only on a FAIL. Warnings never change the exit code.

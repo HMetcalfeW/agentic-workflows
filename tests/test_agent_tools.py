@@ -20,7 +20,7 @@ READ_TOOLS = (DISCOVER, READ)
 HUB_PREFIX = "mcp__hub"
 
 WITH_HUB = ["scout", "reviewer", "verifier", "builder"]
-WITHOUT_HUB = ["checker", "architect"]
+WITHOUT_HUB = ["checker", "architect", "runner"]
 
 TOOLS_KEY = re.compile(r"^tools\s*:")
 
@@ -135,7 +135,7 @@ class AgentToolsTests(unittest.TestCase):
                 with self.subTest(file=os.path.basename(path), entry=entry):
                     self.assertNotIn("*", entry, "%s: tools: entry %s has a wildcard" % (path, entry))
 
-    def test_checker_and_architect_have_no_mcp_entry(self):
+    def test_checker_architect_and_runner_have_no_mcp_entry(self):
         for name in WITHOUT_HUB:
             path = agent_path(name)
             with self.subTest(agent=name):

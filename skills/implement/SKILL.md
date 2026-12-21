@@ -36,7 +36,8 @@ Brief the architect with the idea, acceptance checks, the merged map, and the pl
 - goal and non-goals;
 - design, with the reasoning for choices that were not obvious;
 - **work packages**: each with the exact files it owns, its spec, its acceptance command, and its
-  dependencies on other packages. Packages that run in parallel must own disjoint files;
+  dependencies on other packages. Size each to finish in about 60 requests. Packages that run in
+  parallel must own disjoint files;
 - test plan covering positive, negative, and every output path;
 - risks and open decisions, each marked `needs Hunter` or `architect decided: …`.
 
@@ -57,17 +58,20 @@ five lines and proceed.
 ## 4. Check (Haiku `checker`)
 
 Run the project's full gates: lint, tests with coverage, build, in the order `AGENTS.md` names.
-Return raw failures. Route each failure to the builder that owns the file, with the raw output,
+Return raw failures.
+Route each failure to a builder for the package that owns the file, with the raw output,
 per the playbook escalation rules (one retry, then one tier up, then stop). Cross-package failures
-go back to the architect.
+go back to the architect. Use a fresh builder when the original is past the idle limit in the
+playbook's context budget.
 
 ## 5. Review (Opus `reviewer`, fresh context)
 
 Brief the reviewer with all changes intended for the PR, including staged, unstaged and new files,
 plus the plan and playbook. Keep the builders' reports out of the brief. Route confirmed high
-findings and any other required findings to the owning builder. Have an independent reviewer or
-verifier check the fixes and rerun affected gates. Record any permitted deferrals with Hunter's
-decision. Carry the updated diff into PR review.
+findings and any other required findings to a builder for the package that owns the file, and use a
+fresh builder when the original is past the idle limit in the playbook's context budget. Have an
+independent reviewer or verifier check the fixes and rerun affected gates. Record any permitted
+deferrals with Hunter's decision. Carry the updated diff into PR review.
 
 ## 6. Deliver
 
@@ -75,6 +79,12 @@ decision. Carry the updated diff into PR review.
 - Apply the playbook's Git rule. Stage and hand off the commit, push and PR by default. When
   authorized to contribute directly, open the draft PR after the gates pass and the local review
   findings that block a PR are resolved. Keep delivery pending until the remaining steps pass.
+- When authorized to contribute directly, hand the mechanical steps (commit what is staged, push
+  the branch, open the draft PR, update it from `main`, watch CI, log to `ws`) to the `runner` with
+  the exact branch, commit message, PR title and body file, the authorisation under the playbook's
+  Git rule to commit, push and open the draft PR, and the `ws --as` name when there is a queue. Give
+  it the PR number once the PR is open. Judging a failed check, marking a PR ready and merging stay
+  out of its brief.
 - Once the PR is open, use the review skill and the repo's reviewer requirements to get an
   independent numeric score for the complete PR diff on its current head. Fix and independently
   verify every required finding. Rerun affected gates and get a new independent score on the

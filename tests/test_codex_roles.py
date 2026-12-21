@@ -17,6 +17,7 @@ EXPECTED = {
     "verifier": ("gpt-6.2-sol", "high"),
     "scout": ("gpt-6.1-terra", "xhigh"),
     "checker": ("gpt-6-luna", "xhigh"),
+    "runner": ("gpt-6.2-sol", "high"),
 }
 
 

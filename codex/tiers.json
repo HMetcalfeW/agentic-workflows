@@ -36,6 +36,11 @@
       "tier": "haiku",
       "family": "luna",
       "effort": "xhigh"
+    },
+    "runner": {
+      "tier": "sonnet",
+      "family": "sol",
+      "effort": "high"
     }
   }
 }
