@@ -53,23 +53,55 @@ class ContextBudgetPlaybookTests(unittest.TestCase):
                 self.assertIn(present, text)
                 self.assertNotIn(absent, text)
 
-    def test_generator_fails_when_the_idle_limit_wording_moves(self):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        root = Path(temp.name)
-        for source in ("agents", "skills", "codex"):
-            shutil.copytree(ROOT / source, root / source)
-        (root / "scripts").mkdir()
-        shutil.copyfile(ROOT / "scripts/gen-codex.py", root / "scripts/gen-codex.py")
-        path = root / "skills/playbook/SKILL.md"
-        original = path.read_text(encoding="utf-8")
-        self.assertIn("more than five minutes", original)
-        path.write_text(original.replace("more than five minutes", "over five minutes"),
-                        encoding="utf-8")
-        result = subprocess.run([sys.executable, str(root / "scripts/gen-codex.py")],
-                                capture_output=True, text=True, cwd=root)
-        self.assertEqual(result.returncode, 2, result.stderr)
-        self.assertIn("rule playbook-idle-limit matched 0 times", result.stderr)
+    def test_generator_fails_when_rewritten_wording_moves(self):
+        for rule, old, new in (
+            ("playbook-idle-limit", "more than five minutes", "over five minutes"),
+            ("playbook-idle-cache", "its cache has expired", "its cache is gone"),
+        ):
+            with self.subTest(rule=rule):
+                temp = tempfile.TemporaryDirectory()
+                self.addCleanup(temp.cleanup)
+                root = Path(temp.name)
+                for source in ("agents", "skills", "codex"):
+                    shutil.copytree(ROOT / source, root / source)
+                (root / "scripts").mkdir()
+                shutil.copyfile(ROOT / "scripts/gen-codex.py", root / "scripts/gen-codex.py")
+                path = root / "skills/playbook/SKILL.md"
+                original = path.read_text(encoding="utf-8")
+                self.assertIn(old, original)
+                path.write_text(original.replace(old, new), encoding="utf-8")
+                result = subprocess.run([sys.executable, str(root / "scripts/gen-codex.py")],
+                                        capture_output=True, text=True, cwd=root)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("rule %s matched 0 times" % rule, result.stderr)
+
+    def test_cache_expiry_is_certain_for_claude_and_possible_for_codex(self):
+        for tier, present, absent in (
+            ("", "its cache has expired, so resuming it pays full price for its whole context.",
+             "may have expired"),
+            ("codex", "its cache may have expired, so resuming it can pay full price for its "
+                      "whole context.", "has expired"),
+        ):
+            with self.subTest(tier=tier or "claude"):
+                text = prose(playbook(tier))
+                self.assertIn(present, text)
+                self.assertNotIn(absent, text)
+
+    def test_both_playbooks_brief_a_fresh_agent_from_the_plan(self):
+        for tier in ("", "codex"):
+            with self.subTest(tier=tier or "claude"):
+                budget = prose(section(playbook(tier), "### Context budget"))
+                self.assertIn("Brief it with the plan section, the finished agent's CHANGED list "
+                              "and the raw failure.", budget)
+
+    def test_a_dependent_chain_stays_with_one_agent_while_it_fits(self):
+        for tier in ("", "codex"):
+            with self.subTest(tier=tier or "claude"):
+                budget = prose(section(playbook(tier), "### Context budget"))
+                self.assertIn("Split a larger one by file ownership. Keep a dependent chain with "
+                              "one agent while it fits in one context, and sequence it only when "
+                              "it does not.", budget)
+                self.assertNotIn("or sequence the parts", budget)
 
     def test_both_playbooks_carry_the_context_budget(self):
         for tier in ("", "codex"):
@@ -141,8 +173,10 @@ class ContextBudgetPlaybookTests(unittest.TestCase):
                                             "budget"), 2)
                 self.assertNotIn("the owning builder", text)
                 self.assertIn("to the `runner` with the exact branch, commit message and PR "
-                              "number, Hunter's authorisation to commit and push, and the "
-                              "`ws --as` name when there is a queue.", deliver)
+                              "number, the authorisation under the playbook's Git rule to commit, "
+                              "push and open the draft PR, and the `ws --as` name when there is a "
+                              "queue.", deliver)
+                self.assertNotIn("authorisation to commit and push", deliver)
                 self.assertIn("Judging a failed check, marking a PR ready and merging stay out "
                               "of its brief", deliver)
 
@@ -197,9 +231,28 @@ class RunnerTests(unittest.TestCase):
                     with self.subTest(file=relative, act=act):
                         self.assertIn(act, acts)
 
-    def test_runner_delivers_only_with_hunters_authorisation(self):
+    def test_runner_does_the_briefed_steps_and_nothing_else(self):
+        self.assert_carries("Carry out the pull request, CI and queue steps in your brief, in "
+                            "order, and nothing else.")
+
+    def test_runner_delivers_only_when_the_playbook_git_rule_allows_it(self):
         self.assert_carries("Commit, push or open a pull request only when the brief says "
-                            "Hunter authorised it.")
+                            "Hunter authorised it, or that the playbook's unattended rule "
+                            "applies: nobody is there to run the paste block.")
+
+    def test_runner_updates_a_branch_by_a_signed_merge_from_fresh_main(self):
+        self.assert_carries("To update a branch from `main`, run `git fetch origin`, then "
+                            "`git merge -S --signoff --no-edit origin/main`, then push.")
+        self.assert_carries("This merge is the one commit that is not made from staged changes.")
+
+    def test_runner_aborts_any_incomplete_merge_and_returns_the_error(self):
+        self.assert_carries("If the merge does not complete, from a conflict, a failed signature "
+                            "or anything else, run `git merge --abort` and return the raw error "
+                            "and any conflicting paths.")
+
+    def test_runner_returns_each_check_result_with_the_trimmed_failure(self):
+        self.assert_carries("Return each check's conclusion plus the failing job's log trimmed "
+                            "to the failure.")
 
     def test_runner_checks_the_branch_before_a_commit_or_push(self):
         self.assert_carries("Before a commit or push, confirm that the current branch is the "
@@ -234,6 +287,39 @@ class RunnerTests(unittest.TestCase):
         self.assert_carries("If a step fails, conflicts or is denied, stop and return it; do "
                             "not look for another route. The one exception is the playbook's "
                             "broken tool shim rule.")
+
+
+class AgentDefinitionTests(unittest.TestCase):
+    def test_every_agent_loads_the_playbook(self):
+        sources = sorted((ROOT / "agents").glob("*.md"))
+        self.assertTrue(sources)
+        for path in sources:
+            with self.subTest(agent=path.stem, file="source"):
+                self.assertRegex(frontmatter(path.read_text(encoding="utf-8")),
+                                 r"(?m)^skills:\n(?:[ \t]+-.*\n)*?[ \t]+- playbook(?:[ \t]+#.*)?$")
+            with self.subTest(agent=path.stem, file="generated"):
+                self.assertIn("Follow the `playbook` skill (`$playbook`)",
+                              prose(read("codex/agents/%s.toml" % path.stem)))
+
+    def test_architect_reads_from_the_scout_map_and_sizes_packages(self):
+        for relative in ("agents/architect.md", "codex/agents/architect.toml"):
+            for rule in (
+                "Start from the scout map and open only the files a design choice depends on.",
+                "Size each package to finish in about 60 requests.",
+            ):
+                with self.subTest(file=relative, rule=rule):
+                    self.assertIn(rule, prose(read(relative)))
+
+
+class CodexDocsTests(unittest.TestCase):
+    def test_instruction_only_limit_covers_the_runner(self):
+        limits = section(read("docs/codex.md"), "## Limits")
+        bullets = [prose(b) for b in re.split(r"(?m)^- ", limits)]
+        found = [b for b in bullets if b.startswith("Read-only agents are instruction-only.")]
+        self.assertEqual(len(found), 1)
+        self.assertIn("`scout`, `checker`, `verifier`, `reviewer` and `runner` can write", found[0])
+        self.assertIn("The `runner` reports its own `git status --short` in its STATE line.",
+                      found[0])
 
 
 class CompactInstructionTests(unittest.TestCase):

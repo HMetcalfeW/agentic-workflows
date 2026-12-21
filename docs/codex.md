@@ -274,8 +274,10 @@ control. Read these before relying on it.
 - There is no exact-command form, so `git status` also allows `git status --porcelain`, and the
   flag-based asks for `go test` profile and trace flags are not expressible.
 - Read-only agents are instruction-only. A custom agent inherits the parent session's sandbox, so
-  `scout`, `checker`, `verifier` and `reviewer` can write if they ignore their instructions. The
-  playbook tells the orchestrator to run `git status --short` after each one returns.
+  `scout`, `checker`, `verifier`, `reviewer` and `runner` can write if they ignore their
+  instructions. The playbook tells the orchestrator to run `git status --short` after a `scout`,
+  `checker`, `verifier` or `reviewer` returns. The `runner` reports its own `git status --short` in
+  its STATE line.
 - Named agents can pin their model and effort. Use the [role routing](#role-routing) override
   procedure for escalations.
 - The ten Claude plugins in `claude/settings.json` and the `evals/` suite have no Codex equivalent.

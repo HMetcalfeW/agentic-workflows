@@ -85,9 +85,9 @@ deferrals with Hunter's decision. Carry the updated diff into PR review.
   findings that block a PR are resolved. Keep delivery pending until the remaining steps pass.
 - When authorized to contribute directly, hand the mechanical steps (commit what is staged, push
   the branch, open the draft PR, update it from `main`, watch CI, log to `ws`) to the `runner` with
-  the exact branch, commit message and PR number, Hunter's authorisation to commit and push, and the
-  `ws --as` name when there is a queue. Judging a failed check, marking a PR ready and merging stay
-  out of its brief.
+  the exact branch, commit message and PR number, the authorisation under the playbook's Git rule to
+  commit, push and open the draft PR, and the `ws --as` name when there is a queue. Judging a failed
+  check, marking a PR ready and merging stay out of its brief.
 - Once the PR is open, use the review skill and the repo's reviewer requirements to get an
   independent numeric score for the complete PR diff on its current head. Fix and independently
   verify every required finding. Rerun affected gates and get a new independent score on the

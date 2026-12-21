@@ -130,8 +130,9 @@ Keep the orchestrator's context for decisions.
 - The main session decides, designs, briefs and inspects renders. The `runner` handles pull request
   updates and CI watching, with the queue steps that go with them; the main session runs a single
   `ws` command itself. The `checker` runs the gates. Each returns only the result.
-- Size a work package to finish in about 60 requests. Split a larger one by file ownership, or
-  sequence the parts.
+- Size a work package to finish in about 60 requests. Split a larger one by file ownership. Keep a
+  dependent chain with one agent while it fits in one context, and sequence it only when it does
+  not.
 - At each stage boundary (plan agreed, PR opened, PR merged), write down every decision, its reason
   and the options rejected, in the plan or with `ws log`. Then tell Hunter it is a good point to
   compact or start a fresh session, in the same message as the next step, and carry on. The note
@@ -139,7 +140,8 @@ Keep the orchestrator's context for decisions.
   about.
 - When a finished agent has been idle for more than 30 minutes, give follow-up work to a fresh
   agent. Brief it with the plan section, the finished agent's CHANGED list and the raw failure.
-  After that long its cache has expired, so resuming it pays full price for its whole context.
+  After that long its cache may have expired, so resuming it can pay full price for its whole
+  context.
 
 ### Scaled work across sessions
 

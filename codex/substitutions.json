@@ -51,6 +51,15 @@
       "count": 1
     },
     {
+      "id": "playbook-idle-cache",
+      "why": "The measurement covers gaps up to 30 minutes. Beyond that Codex lost its cache in some gaps, not all.",
+      "type": "literal",
+      "in": ["skill:playbook"],
+      "find": "its cache has expired, so resuming it pays full price for its whole context",
+      "replace": "its cache may have expired, so resuming it can pay full price for its whole context",
+      "count": 1
+    },
+    {
       "id": "playbook-agent-names",
       "why": "Resolve current model generations at dispatch so stale named and explicit pins cannot select older models.",
       "type": "literal",
