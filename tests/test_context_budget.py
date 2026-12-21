@@ -134,8 +134,8 @@ class ContextBudgetPlaybookTests(unittest.TestCase):
                 rows = re.findall(r"(?m)^\| `runner` \|.*$", playbook(tier))
                 self.assertEqual(len(rows), 1)
                 cells = [cell.strip() for cell in rows[0].strip("|").split("|")]
-                self.assertEqual(cells[-1],
-                                 "edit files, resolve conflicts, merge, mark ready, approve")
+                self.assertEqual(cells[-1], "edit files, resolve conflicts, merge a PR, "
+                                            "mark one ready, approve")
 
     def test_attempts_count_per_package(self):
         for tier in ("", "codex"):
@@ -172,10 +172,12 @@ class ContextBudgetPlaybookTests(unittest.TestCase):
                 self.assertEqual(text.count("past the idle limit in the playbook's context "
                                             "budget"), 2)
                 self.assertNotIn("the owning builder", text)
-                self.assertIn("to the `runner` with the exact branch, commit message and PR "
-                              "number, the authorisation under the playbook's Git rule to commit, "
-                              "push and open the draft PR, and the `ws --as` name when there is a "
-                              "queue.", deliver)
+                self.assertIn("to the `runner` with the exact branch, commit message, PR title "
+                              "and body file, the authorisation under the playbook's Git rule to "
+                              "commit, push and open the draft PR, and the `ws --as` name when "
+                              "there is a queue.", deliver)
+                self.assertIn("Give it the PR number once the PR is open.", deliver)
+                self.assertNotIn("commit message and PR number", deliver)
                 self.assertNotIn("authorisation to commit and push", deliver)
                 self.assertIn("Judging a failed check, marking a PR ready and merging stay out "
                               "of its brief", deliver)
@@ -240,15 +242,44 @@ class RunnerTests(unittest.TestCase):
                             "Hunter authorised it, or that the playbook's unattended rule "
                             "applies: nobody is there to run the paste block.")
 
+    def test_runner_description_limits_merging_to_pull_requests(self):
+        description = ("Never edits files, resolves conflicts, merges a PR, marks one ready or "
+                       "approves.")
+        source = re.findall(r"(?m)^description:(.*)$", frontmatter(read(RUNNER_SOURCE)))
+        generated = re.findall(r"(?m)^description =(.*)$", read("codex/agents/runner.toml"))
+        for relative, values in zip(RUNNER_FILES, (source, generated)):
+            with self.subTest(file=relative):
+                self.assertEqual(len(values), 1)
+                self.assertTrue(values[0].strip().endswith(description + '"'), values[0])
+
+    def test_runner_checks_for_a_clean_idle_tree_before_it_merges(self):
+        check = ("To update a branch from `main`, first confirm that the working tree is clean "
+                 "and that no merge, rebase or cherry-pick is in progress.")
+        for relative in RUNNER_FILES:
+            with self.subTest(file=relative):
+                text = prose(read(relative))
+                self.assertIn(check, text)
+                self.assertIn("git merge", text)
+                self.assertLess(text.index(check), text.index("git merge"))
+
+    def test_runner_returns_a_dirty_or_busy_tree_untouched(self):
+        self.assert_carries("cherry-pick is in progress. If not, stop and return that state "
+                            "untouched.")
+
     def test_runner_updates_a_branch_by_a_signed_merge_from_fresh_main(self):
-        self.assert_carries("To update a branch from `main`, run `git fetch origin`, then "
+        self.assert_carries("Then run `git fetch origin`, then "
                             "`git merge -S --signoff --no-edit origin/main`, then push.")
         self.assert_carries("This merge is the one commit that is not made from staged changes.")
 
-    def test_runner_aborts_any_incomplete_merge_and_returns_the_error(self):
-        self.assert_carries("If the merge does not complete, from a conflict, a failed signature "
-                            "or anything else, run `git merge --abort` and return the raw error "
-                            "and any conflicting paths.")
+    def test_runner_aborts_its_own_incomplete_merge_and_returns_the_error(self):
+        self.assert_carries("If the merge you started does not complete, run `git merge --abort` "
+                            "and return the raw error and any conflicting paths.")
+        for relative in RUNNER_FILES:
+            with self.subTest(file=relative):
+                self.assertNotIn("If the merge does not complete", prose(read(relative)))
+
+    def test_runner_never_aborts_a_merge_it_did_not_start(self):
+        self.assert_carries("Never abort a merge you did not start.")
 
     def test_runner_returns_each_check_result_with_the_trimmed_failure(self):
         self.assert_carries("Return each check's conclusion plus the failing job's log trimmed "

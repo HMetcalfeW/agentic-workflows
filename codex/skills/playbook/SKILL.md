@@ -70,7 +70,7 @@ file before this one.
 | `scout` | `gpt-6.1-terra` | xhigh | locate code, map conventions, list call sites with `file:line` | edit, judge, summarize beyond its brief |
 | `builder` | `gpt-6.2-sol` | high | implement one work package with tests, run that package's tests | touch files outside its package; review itself |
 | `checker` | `gpt-6-luna` | xhigh | run lint, tests, build; return raw failures verbatim | interpret or fix |
-| `runner` | `gpt-6.2-sol` | high | run the PR, CI and queue steps its brief names, return the results | edit files, resolve conflicts, merge, mark ready, approve |
+| `runner` | `gpt-6.2-sol` | high | run the PR, CI and queue steps its brief names, return the results | edit files, resolve conflicts, merge a PR, mark one ready, approve |
 | `verifier` | `gpt-6.2-sol` | high | confirm or refute one specific claim against the code with evidence | fix anything |
 | `reviewer` | `gpt-6.3-astra` | high | independent review of a diff against this playbook and the plan | see the builders' summaries before the code |
 

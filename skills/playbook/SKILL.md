@@ -68,7 +68,7 @@ file wins for that project. Read the project file before this one.
 | `scout` | Haiku | low | locate code, map conventions, list call sites with `file:line` | edit, judge, summarize beyond its brief |
 | `builder` | Sonnet | high | implement one work package with tests, run that package's tests | touch files outside its package; review itself |
 | `checker` | Haiku | low | run lint, tests, build; return raw failures verbatim | interpret or fix |
-| `runner` | Sonnet | medium | run the PR, CI and queue steps its brief names, return the results | edit files, resolve conflicts, merge, mark ready, approve |
+| `runner` | Sonnet | medium | run the PR, CI and queue steps its brief names, return the results | edit files, resolve conflicts, merge a PR, mark one ready, approve |
 | `verifier` | Sonnet | medium | confirm or refute one specific claim against the code with evidence | fix anything |
 | `reviewer` | Opus | high | independent review of a diff against this playbook and the plan | see the builders' summaries before the code |
 
