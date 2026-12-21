@@ -50,6 +50,7 @@ In Codex the same skills are `$review`, `$implement` and `$workstream`.
 | `shell/agentic.sh` | `wt <branch>` gives each agent its own git worktree. Also `wtl`, `wtrm`, `ccp`. |
 | `scripts/gen-codex.py` | Writes `codex/agents/` and `codex/skills/` from `agents/` and `skills/`. `--check` fails on drift. |
 | `scripts/doctor.sh` | Pass/fail check of the setup. |
+| `scripts/agent-usage.py` | Weekly report of what Codex, Claude Code and Antigravity sessions cost at API list prices, from local logs. See [docs/usage.md](docs/usage.md). |
 | `docs/` | Setup, permissions, Codex and eval notes, plus the research and design behind the model tiers. |
 
 Tier policy: Opus and Fable for design, research and review; Sonnet for implementation; Haiku for
@@ -93,4 +94,5 @@ Agent names differ by install. Loose files give `verifier`; the plugin gives
 - [docs/codex.md](docs/codex.md): what bootstrap installs for Codex, how the files are generated,
   attribution stripping, and the limits.
 - [docs/permissions.md](docs/permissions.md): the permission policy and where it falls short.
+- [docs/usage.md](docs/usage.md): the cost report, its weekly routine, terms and price file.
 - [docs/evals.md](docs/evals.md): running the evals, results, and what the first runs showed.
