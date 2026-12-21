@@ -3,6 +3,7 @@ name: builder
 description: "Implements one work package from a plan, with tests, touching only the files it owns, and runs that package's acceptance command before returning. Follows the playbook's code and testing standards."
 model: sonnet
 effort: high
+autoCompactWindow: 230000
 tools: Read, Edit, Write, Bash, Grep, Glob, mcp__hub__discover_tools, mcp__hub__call_read
 skills:
   - playbook   # when installed as a plugin, this may need the namespaced form agentic-workflows:playbook; verify on first run

@@ -70,6 +70,7 @@ file before this one.
 | `scout` | `gpt-6.1-terra` | xhigh | locate code, map conventions, list call sites with `file:line` | edit, judge, summarize beyond its brief |
 | `builder` | `gpt-6.2-sol` | high | implement one work package with tests, run that package's tests | touch files outside its package; review itself |
 | `checker` | `gpt-6-luna` | xhigh | run lint, tests, build; return raw failures verbatim | interpret or fix |
+| `runner` | `gpt-6.2-sol` | high | run the PR, CI and queue steps its brief names, return the results | edit files, resolve conflicts, merge, mark ready, approve |
 | `verifier` | `gpt-6.2-sol` | high | confirm or refute one specific claim against the code with evidence | fix anything |
 | `reviewer` | `gpt-6.3-astra` | high | independent review of a diff against this playbook and the plan | see the builders' summaries before the code |
 
@@ -77,9 +78,10 @@ Use the architect for architecture, implementation plans, design trade-offs with
 escalations. Use the current Astra model with at least `high` for standalone core design or research
 in a fresh `default` agent with a scoped brief. Use the reviewer for independent review. Route
 implementation and targeted verification to the builder and verifier. Use the scout for read-only
-comparisons and lookups across files. Use the checker for fixed gates. For a concise evidence
-summary or mechanical lookup, use the current Luna model with at least `xhigh` in a fresh `default`
-agent with a scoped brief. Scouts and checkers have no approval authority.
+comparisons and lookups across files. Use the checker for fixed gates. Use the runner for pull
+request and CI steps, with the queue steps that go with them. For a concise evidence summary or
+mechanical lookup, use the current Luna model with at least `xhigh` in a fresh `default` agent with
+a scoped brief. Scouts, checkers and runners have no approval authority.
 
 Custom agents inherit the parent session's sandbox. The Never column is enforced by instruction.
 After a `scout`, `checker`, `verifier` or `reviewer` returns, run `git status --short` and report
@@ -119,6 +121,25 @@ starting dependent work, or ending the turn.
   a review, and verification of built code, are always delegated to a fresh-context agent, even when
   the target is two files. The orchestrator partitions, briefs, and compiles; it never produces the
   evidence it then judges. A small target means one verifier, not zero.
+
+### Context budget
+
+Every request re-sends the whole context, so a long main session pays for its history at each step.
+Keep the orchestrator's context for decisions.
+
+- The main session decides, designs, briefs and inspects renders. The `runner` handles pull request
+  updates and CI watching, with the queue steps that go with them; the main session runs a single
+  `ws` command itself. The `checker` runs the gates. Each returns only the result.
+- Size a work package to finish in about 60 requests. Split a larger one by file ownership, or
+  sequence the parts.
+- At each stage boundary (plan agreed, PR opened, PR merged), write down every decision, its reason
+  and the options rejected, in the plan or with `ws log`. Then tell Hunter it is a good point to
+  compact or start a fresh session, in the same message as the next step, and carry on. The note
+  never ends the turn. A summary keeps what was stated outright and can lose what was only reasoned
+  about.
+- When a finished agent has been idle for more than 30 minutes, give follow-up work to a fresh
+  agent. Brief it with the plan section, the finished agent's CHANGED list and the raw failure.
+  After that long its cache has expired, so resuming it pays full price for its whole context.
 
 ### Scaled work across sessions
 
@@ -181,6 +202,8 @@ notice you have written an announcement with no call behind it, make the call.
   the final failure before reporting to Hunter. Continue independent packages.
 - A checker failure that spans packages (shared file, API change) goes back to the architect, not
   to a builder.
+- Attempts count per package, not per builder. A fresh builder does not reset them, and its brief
+  states the attempt number.
 
 ### Return shapes
 
@@ -203,6 +226,13 @@ Checker:
 ```
 COMMAND: exact command and exit code
 FAILURES: raw output, trimmed to the failing items, nothing paraphrased
+```
+
+Runner:
+```
+DONE: each step with its exact command and result (PR link, head SHA, check conclusions)
+STOPPED AT: the first step that failed or was denied, with its raw output, or none
+STATE: branch, head SHA and `git status --short` at the end
 ```
 
 Verifier and reviewer, per finding:

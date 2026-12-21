@@ -42,7 +42,7 @@ In Codex the same skills are `$review`, `$implement` and `$workstream`.
 | `skills/review/` | Records verified findings on a diff, PR, branch or tree in `docs/code-review.md`. For PR delivery, records an independent numeric score on the complete diff for the reviewed head. |
 | `skills/workstream/` | How sessions share a repo: claim an item, work in a worktree, hand over, take over a stale claim, through the `ws` command. |
 | `bin/ws` | The one writer for a repo's local `.workstreams/` queue. Python 3.9+, standard library only. `bootstrap.sh` installs a copy at `~/.local/bin/ws`; tests are in `tests/`. |
-| `agents/` | `scout` and `checker` (Haiku), `builder` and `verifier` (Sonnet), `reviewer` (Opus), `architect` (Fable). |
+| `agents/` | `scout` and `checker` (Haiku), `builder`, `verifier` and `runner` (Sonnet), `reviewer` (Opus), `architect` (Fable). |
 | `evals/` | Behavioural tests for `/implement` and `/review`, run with `claude plugin eval`. |
 | `Brewfile`, `bootstrap.sh` | The tools and the script that installs everything. |
 | `codex/` | The Codex layer: generated skills and agents, `tiers.json`, command rules, a config block, the attribution hook and git hooks, and tests. |

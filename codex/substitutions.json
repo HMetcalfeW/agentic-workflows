@@ -39,7 +39,16 @@
       "type": "literal",
       "in": ["skill:playbook"],
       "find": "Hunter's rule: Opus and Fable for design, research and review; Sonnet for implementation; Haiku\nonly for narrow, checkable work. Escalate one tier when a role fails its check twice.",
-      "replace": "Use the architect for architecture, implementation plans, design trade-offs with Hunter, and hard escalations. Use the current Astra model with at least `{effort:reviewer}` for standalone core design or research in a fresh `default` agent with a scoped brief. Use the reviewer for independent review. Route implementation and targeted verification to the builder and verifier. Use the scout for read-only comparisons and lookups across files. Use the checker for fixed gates. For a concise evidence summary or mechanical lookup, use the current Luna model with at least `{effort:checker}` in a fresh `default` agent with a scoped brief. Scouts and checkers have no approval authority.\n\nCustom agents inherit the parent session's sandbox. The Never column is enforced by instruction. After a `scout`, `checker`, `verifier` or `reviewer` returns, run `git status --short` and report any change it made."
+      "replace": "Use the architect for architecture, implementation plans, design trade-offs with Hunter, and hard escalations. Use the current Astra model with at least `{effort:reviewer}` for standalone core design or research in a fresh `default` agent with a scoped brief. Use the reviewer for independent review. Route implementation and targeted verification to the builder and verifier. Use the scout for read-only comparisons and lookups across files. Use the checker for fixed gates. Use the runner for pull request and CI steps, with the queue steps that go with them. For a concise evidence summary or mechanical lookup, use the current Luna model with at least `{effort:checker}` in a fresh `default` agent with a scoped brief. Scouts, checkers and runners have no approval authority.\n\nCustom agents inherit the parent session's sandbox. The Never column is enforced by instruction. After a `scout`, `checker`, `verifier` or `reviewer` returns, run `git status --short` and report any change it made."
+    },
+    {
+      "id": "playbook-idle-limit",
+      "why": "Codex kept its prompt cache in all 289 subagent gaps of 5 to 30 minutes measured in December 2026.",
+      "type": "literal",
+      "in": ["skill:playbook"],
+      "find": "more than five minutes",
+      "replace": "more than 30 minutes",
+      "count": 1
     },
     {
       "id": "playbook-agent-names",

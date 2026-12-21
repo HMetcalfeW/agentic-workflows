@@ -15,7 +15,7 @@ alike (see [Setup](setup.md#what-bootstrap-changes)).
 |---|---|---|
 | `~/.codex/AGENTS.md` | `claude/CLAUDE.md` | Symlink. The global rules, shared with Claude. |
 | `~/.agents/skills/<name>` | `codex/skills/<name>` | Symlinks: `playbook`, `implement`, `review`, `workstream`. |
-| `~/.codex/agents/<role>.toml` | `codex/agents/<role>.toml` | Symlinks: the six roles. |
+| `~/.codex/agents/<role>.toml` | `codex/agents/<role>.toml` | Symlinks: the seven roles. |
 | `~/.codex/rules/agentic.rules` | `codex/rules/agentic.rules` | **Copy**, mode 644. The command policy. |
 | `~/.codex/hooks/strip-attribution` | `codex/hooks/strip-attribution` | **Copy**, mode 755. A PreToolUse hook. |
 | `~/.local/bin/ws` | `bin/ws` | **Copy**, mode 755. The work-queue tool the `workstream` skill runs. Installed with or without Codex. |
@@ -122,14 +122,15 @@ stale. Two files drive the script:
 ### Role routing
 
 The generated [Playbook](../codex/skills/playbook/SKILL.md#roles-and-tiers) shows the stored model
-pins and minimum efforts for the six roles. Use the architect for architecture, design trade-offs
+pins and minimum efforts for the seven roles. Use the architect for architecture, design trade-offs
 with Hunter, and hard escalations. For core design and research, use a fresh `default` agent with
 a scoped brief and the newest eligible Astra model from the live catalog at `high` or above.
 Reserve the reviewer for independent review. The builder implements and tests a package, and the
 verifier checks specific claims. The scout compares code and conventions across files. The checker
-runs fixed gates and reports the results. For a concise evidence summary or mechanical lookup, use
-a fresh `default` agent with a scoped brief and the newest eligible Luna model from the live
-catalog at `xhigh` or above.
+runs fixed gates and reports the results. The runner carries out the pull request and CI steps its
+brief names, with the queue steps that go with them, and has no approval authority. For a concise
+evidence summary or mechanical lookup, use a fresh `default` agent with a scoped brief and the
+newest eligible Luna model from the live catalog at `xhigh` or above.
 
 Before each delegation, check the live model catalog exposed by the session
 (`list_agent_models` when available). Use the newest available generation in the assigned family,
