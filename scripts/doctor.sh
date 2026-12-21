@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Check that this machine matches the repo: tools, Claude config links and settings, the
-# ws copy in ~/.local/bin, Codex config (when codex is installed), shell rc.
+# private-text-guard hook and its list, the ws copy in ~/.local/bin, Codex config (when
+# codex is installed), shell rc.
 #   scripts/doctor.sh [--skip-tools]
 # --skip-tools leaves out the checks that depend on the machine (tools, claude version,
 # plugins, git signing, gh auth, ws on PATH). The Codex checks still run when codex is installed.
@@ -252,6 +253,72 @@ check_copy() {
   fi
 }
 
+# claude_cmd_dir: how the hook command names the Claude directory (the same function is in
+# bootstrap.sh)
+claude_cmd_dir() {
+  local d=${CLAUDE_DIR%/}
+  case "$d" in /*) ;; *) d="$PWD/$d" ;; esac
+  [ "$d" != "$HOME/.claude" ] || return 0
+  jq -rn --arg d "$d" 'if ($d | test("^[A-Za-z0-9_./@+-]+$")) then $d else $d | @sh end'
+}
+
+# hooks_run <file> <fragment> <prefix> <dir|"">: true when every command in the fragment
+# (with <prefix> replaced by <dir>, as bootstrap.sh does) appears in the file; a leading ~
+# counts as $HOME
+hooks_run() {
+  jq -e --arg home "$HOME" --arg prefix "$3" --arg cdir "$4" --slurpfile frag "$2" '
+    def norm: if startswith("~/") then $home + .[1:] else . end;
+    def place: if $cdir != "" and startswith($prefix) then $cdir + .[($prefix | length) - 1:] else . end;
+    [(.hooks // {})[][]?.hooks[]?.command // empty | norm] as $have
+    | [$frag[0].hooks[][].hooks[].command | place | norm] | all(. as $w | $have | any(. == $w))
+  ' "$1" >/dev/null 2>&1
+}
+
+# guard_starts <hook>: true when it takes a harmless command, exits 0 and says nothing
+guard_starts() {
+  local out
+  out=$(printf '%s' '{"tool_name":"Bash","tool_input":{"command":"ls"}}' | "$1" 2>&1) && [ -z "$out" ]
+}
+
+# bootstrap.sh installs the guard as a copy. Its list holds private strings, so nothing
+# here prints a line of it.
+check_private_text_guard() {
+  local src="$REPO/claude/hooks/private-text-guard" f="$CLAUDE_DIR/settings.json" list
+  local hook="$CLAUDE_DIR/hooks/private-text-guard"
+  list="${XDG_CONFIG_HOME:-$HOME/.config}/agentic-workflows/private-text"
+  echo "private-text-guard"
+  if [ ! -x "$src" ]; then
+    bad "$src is missing or not executable"
+  else
+    check_copy "private-text-guard" "$hook" "$src" exec
+  fi
+  if [ -f "$hook" ] && [ -x "$hook" ]; then
+    guard_starts "$hook"
+    report fail "private-text-guard starts" "$hook does not start cleanly (is python3 on PATH?); Claude Code runs commands unchecked when the hook cannot start"
+  fi
+  if ! has_cmd jq; then
+    warn "jq missing: skipping the settings.json hook check"
+  else
+    # shellcheck disable=SC2088  # the literal ~ is what the fragment holds
+    hooks_run "$f" "$REPO/claude/hooks/hooks.fragment.json" '~/.claude/' "$(claude_cmd_dir)"
+    report warn "settings.json runs private-text-guard" "$f does not run the private-text-guard hook (run ./bootstrap.sh)"
+  fi
+  if [ ! -e "$list" ]; then
+    warn "no private-text list, so the guard does nothing; create $list (see docs/permissions.md)"
+    return 0
+  fi
+  if [ -n "$(find -L "$list" -maxdepth 0 \( -perm -040 -o -perm -004 \) 2>/dev/null)" ]; then
+    bad "$list is readable by group or others (chmod 600 $list)"
+  fi
+  if [ ! -r "$list" ]; then
+    warn "$list cannot be read, so the guard refuses every git or gh command that publishes"
+  elif grep -v '^[[:space:]]*#' "$list" | grep -q '[^[:space:]]'; then
+    ok "private-text list has entries"
+  else
+    warn "$list has no entries, so the guard does nothing"
+  fi
+}
+
 # bin/ws is installed by bootstrap.sh as a copy at ~/.local/bin/ws, so an edit to the repo's
 # bin/ws is not live until bootstrap runs again. Whether a shell finds it depends on the
 # machine's PATH, so that check is one of the --skip-tools ones.
@@ -319,19 +386,15 @@ check_codex_config() {
 }
 
 # every command in the fragment (with ~/.codex/ replaced when CODEX_HOME is set) must appear
-# in hooks.json; a leading ~ counts as $HOME
+# in hooks.json
 check_codex_hooks() {
   local f="$CODEX_DIR/hooks.json" frag="$REPO/codex/hooks/hooks.fragment.json"
   if ! has_cmd jq; then
     warn "jq missing: skipping the Codex hooks.json check"
     return 0
   fi
-  jq -e --arg home "$HOME" --arg cdir "$CODEX_CMD_DIR" --slurpfile frag "$frag" '
-    def norm: if startswith("~/") then $home + .[1:] else . end;
-    def place: if $cdir != "" and startswith("~/.codex/") then $cdir + .[8:] else . end;
-    [(.hooks // {})[][]?.hooks[]?.command // empty | norm] as $have
-    | [$frag[0].hooks[][].hooks[].command | place | norm] | all(. as $w | $have | any(. == $w))
-  ' "$f" >/dev/null 2>&1
+  # shellcheck disable=SC2088  # the literal ~ is what the fragment holds
+  hooks_run "$f" "$frag" '~/.codex/' "$CODEX_CMD_DIR"
   report warn "hooks.json runs the attribution hook" "$f lacks the strip-attribution hook (run ./bootstrap.sh)"
 }
 
@@ -454,6 +517,7 @@ if [ "$SKIP_TOOLS" = 0 ]; then
   check_plugins
 fi
 check_claude_config
+check_private_text_guard
 check_ws
 check_codex
 check_shell_rc

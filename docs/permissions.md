@@ -91,6 +91,65 @@ annotations plus hash-pinned `read_only_overrides` in the user's hub config. A r
 the user's hub config (allow, ask and deny per tier and per server), a second gate this file does not
 control.
 
+## The private-text guard
+
+`claude/hooks/private-text-guard` is a PreToolUse hook on Bash. It refuses `git` and `gh` commands
+that would publish a string you keep private, such as a personal email address. `bootstrap.sh`
+installs a copy in `~/.claude/hooks/` and adds it to the hooks in `~/.claude/settings.json`. It only
+ever denies or stays silent, and its reason names an entry by number, never by text.
+
+It needs `python3`, 3.9 or later, on the PATH that Claude Code runs hooks with. Claude Code runs
+commands unchecked when the hook cannot start, so `scripts/doctor.sh` runs the installed copy once
+and FAILs if it does not start.
+
+It does nothing until you write the list. Bootstrap never creates it. Put one literal string on each
+line in `~/.config/agentic-workflows/private-text` (under `$XDG_CONFIG_HOME` if you set it). Blank
+lines and lines that start with `#` are ignored, and case does not matter. Keep it readable by you
+alone:
+
+```bash
+mkdir -p ~/.config/agentic-workflows
+(umask 077 && touch ~/.config/agentic-workflows/private-text)
+chmod 600 ~/.config/agentic-workflows/private-text
+```
+
+Then add the strings in an editor. It refuses:
+
+- a command with `gh`, or a `git` command that writes (`commit`, `tag`, `merge`, `push`, `rebase`,
+  `config user.email` and the like), whose own text holds an entry. Read-only `git`, such as
+  `git log --author=`, is allowed, so you can still search for a leak;
+- a `gh` command that sends something, or a writing `git` command, that names a file holding an
+  entry. This covers a body file written earlier;
+- a message file given as a variable or command substitution that it cannot expand;
+- `git commit` when the author or committer identity, an added staged line or a staged file name
+  holds an entry;
+- `git commit` when what the same command would stage holds one: after `git add`, or with `-a`,
+  `-i`, `-o` or paths, it reads the changes and new files those would take. Ignored files count
+  only with `git add -f`. A file the command does not add is left alone;
+- `git push` when a commit on no remote-tracking branch holds one in its author, committer, message,
+  added lines or file names, or when an annotated tag named in the push holds one in its tagger or
+  message;
+- a sending command it cannot check: the list is unreadable, git fails, or 20 seconds pass.
+
+Limits. It guards against mistakes and is not a sandbox:
+
+- It covers Claude Code only, not Codex or a command you type in a terminal.
+- It cannot see text that a script or a program builds, an encoded string, `curl`, MCP tools or
+  browser actions.
+- A home path is a poor entry, because ordinary commands contain it.
+- What a command stages is read when it starts, so a file that the same command writes is seen
+  only if its text or source is in the command. With `-A`, `-u`, `-a`, `.` or a path it cannot
+  expand, the whole repository is read, even from a subdirectory or with paths beside them.
+- `git push --tags`, `--mirror` and `--follow-tags` do not check tag messages or taggers: one old
+  tag would block every push. A tag made by the command itself is checked only in the command text,
+  not for the tagger git is configured with.
+- It does not follow `git` or `gh` aliases, expand globs that name files to send (git's own
+  pathspecs are fine), look inside binary changes in commits, or read past the first 5 MB of a file.
+- It judges the identity git is configured with, so a `-c user.email=` or `--author` override does
+  not lift a refusal over a private configured address.
+- A quoted mention of `git commit`, `git add` or `gh` counts as a command, so some harmless
+  commands are refused.
+
 ## Limits
 
 These are patterns, so they miss whatever they do not spell out.

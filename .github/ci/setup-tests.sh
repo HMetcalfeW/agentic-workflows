@@ -9,7 +9,7 @@
 #          repo-spellings hardlinks rc-safety permission-shapes brew-bundle negative
 #          shell-source codex-fresh codex-existing-config codex-config-conflict
 #          codex-config-invalid codex-no-python codex-githooks codex-doctor codex-drift
-#          codex-guard codex-off codex-home codex-test-session ws-install
+#          codex-guard codex-off codex-home codex-test-session ws-install private-text-guard
 # Set BASH_UNDER_TEST=/bin/bash to run bootstrap.sh and doctor.sh under that bash (3.2 on macOS).
 # Runs on BSD and GNU userland (macOS and Ubuntu runners).
 set -euo pipefail
@@ -34,6 +34,13 @@ expect_rc() { # expect_rc <code> <what>
 
 expect_out() { # expect_out <fixed-string> <what>
   grep -qF -- "$1" "$OUT" || fail "$2: output does not contain: $1"
+}
+
+# write_private_list: a synthetic private-text list, mode 600, in the sandbox HOME
+write_private_list() {
+  mkdir -p "$HOME/.config/agentic-workflows"
+  printf '# synthetic\nprivate.person@example.com\n' > "$HOME/.config/agentic-workflows/private-text"
+  chmod 600 "$HOME/.config/agentic-workflows/private-text"
 }
 
 # fail the case if anything ran a brew by name (see the tripwire), then remove the sandbox
@@ -188,7 +195,7 @@ case_migration() {
   assert_no_retired_rules "$HOME/.claude/settings.json"
   jq -e '.permissions.allow | any(. == "Bash(custom thing)")' "$HOME/.claude/settings.json" >/dev/null \
     || fail "custom allow rule was lost"
-  jq -e --argjson hooks "$hooks" '.hooks == $hooks and .theme == "solarized"' "$HOME/.claude/settings.json" >/dev/null \
+  jq -e --argjson hooks "$hooks" '.hooks.PostToolUse == $hooks.PostToolUse and .theme == "solarized"' "$HOME/.claude/settings.json" >/dev/null \
     || fail "user hook or theme was lost"
   jq -e --slurpfile repo claude/settings.json '($repo[0].permissions.allow - .permissions.allow) == []' \
     "$HOME/.claude/settings.json" >/dev/null || fail "repo allow rules are missing after the merge"
@@ -1061,6 +1068,7 @@ EOF2
 case_codex_fresh() {
   require_toml_python || return 0
   codex_sandbox
+  write_private_list
   bootstrap
   expect_rc 0 "first bootstrap run"
   assert_installed "$(rc_for bash)"
@@ -2075,6 +2083,7 @@ case_codex_home() {
   diff -u "$SB/home1" "$SB/home2" || fail "bootstrap changed HOME with a relative CODEX_HOME"
 
   echo "-- everything lands under CODEX_HOME, nothing under ~/.codex"
+  write_private_list
   bootstrap
   expect_rc 0 "bootstrap with CODEX_HOME"
   [ ! -e "$HOME/.codex" ] || fail "bootstrap created ~/.codex although CODEX_HOME is set"
@@ -2143,6 +2152,7 @@ case_ws_install() {
   saved_path=$PATH
   ws="$HOME/.local/bin/ws"
 
+  write_private_list
   echo "-- a fresh bootstrap installs a regular executable copy and warns that the directory is not on PATH"
   bootstrap
   expect_rc 0 "first bootstrap run"
@@ -2300,13 +2310,196 @@ case_ws_install() {
   PATH=$saved_path
 }
 
+# ---- the private-text-guard hook ----
+
+# assert_guard_hook <settings> <command>: PreToolUse runs the command exactly once, for Bash
+assert_guard_hook() {
+  jq -e --arg c "$2" '[.hooks.PreToolUse[]? | select(.matcher == "Bash") | .hooks[]?
+      | select(.command == $c and .type == "command" and .timeout == 30)] | length == 1' "$1" >/dev/null \
+    || fail "$1 does not run $2 exactly once under PreToolUse"
+}
+
+# guard_run <command line> <tool command>: the hook as settings.json spells it, run by a shell
+guard_run() {
+  jq -n --arg c "$2" --arg d "$SB" '{tool_name: "Bash", tool_input: {command: $c}, cwd: $d}' > "$SB/hook.json"
+  run sh -c "$1 < \"\$1\"" sh "$SB/hook.json"
+}
+
+case_private_text_guard() {
+  local hook list s bad saved_path entry=private.person@example.com
+  # shellcheck disable=SC2088  # the literal ~ is what settings.json holds
+  local cmd='~/.claude/hooks/private-text-guard'
+  new_sandbox
+  export SHELL=/bin/bash
+  hook="$HOME/.claude/hooks/private-text-guard"
+  list="$HOME/.config/agentic-workflows/private-text"
+  s="$HOME/.claude/settings.json"
+
+  echo "-- a fresh install copies the hook, registers it and says where the list goes"
+  bootstrap
+  expect_rc 0 "first bootstrap run"
+  assert_copy_of "$hook" "$REPO/claude/hooks/private-text-guard" 755
+  assert_guard_hook "$s" "$cmd"
+  expect_out "private-text-guard is idle until you create $list" "first bootstrap run"
+  [ ! -e "$HOME/.config/agentic-workflows" ] || fail "bootstrap created the private list or its directory"
+  assert_rerun_is_noop
+  doctor --skip-tools
+  expect_rc 0 "doctor without a list"
+  expect_out "  ok    private-text-guard" "doctor without a list"
+  expect_out "  ok    settings.json runs private-text-guard" "doctor without a list"
+  expect_out "  warn  no private-text list" "doctor without a list"
+
+  echo "-- with a list the installed hook refuses, and doctor is quiet and prints no entry"
+  write_private_list
+  bootstrap
+  expect_rc 0 "bootstrap with a list"
+  if grep -F 'private-text-guard is idle' "$OUT" >/dev/null; then fail "bootstrap hinted although the list exists"; fi
+  guard_run "$cmd" "gh pr create --body $entry"
+  expect_rc 0 "the hook on a private command"
+  expect_out '"permissionDecision": "deny"' "the hook on a private command"
+  if grep -F "$entry" "$OUT" >/dev/null; then fail "the hook printed the entry"; fi
+  guard_run "$cmd" "gh pr create --body plain"
+  expect_rc 0 "the hook on a clean command"
+  [ ! -s "$OUT" ] || fail "the hook printed something for a clean command"
+  doctor --skip-tools
+  expect_rc 0 "doctor with a list"
+  expect_out "  ok    private-text list has entries" "doctor with a list"
+  if grep -E '^  (warn|FAIL).*private' "$OUT" >/dev/null; then fail "doctor complained about a good install"; fi
+
+  echo "-- doctor fails on a list that group or others can read"
+  for bad in 640 604 644; do
+    chmod "$bad" "$list"
+    doctor --skip-tools
+    expect_rc 1 "doctor with a list of mode $bad"
+    expect_out "  FAIL  $list is readable by group or others" "doctor with a list of mode $bad"
+    if grep -F "$entry" "$OUT" >/dev/null; then fail "doctor printed an entry"; fi
+  done
+  chmod 600 "$list"
+  printf '# only a comment\n\n' > "$list"
+  doctor --skip-tools
+  expect_rc 0 "doctor with an empty list"
+  expect_out "$list has no entries" "doctor with an empty list"
+
+  echo "-- doctor fails on a changed, linked, missing or non-executable copy, and bootstrap repairs it"
+  printf '# edited\n' >> "$hook"
+  doctor --skip-tools
+  expect_rc 1 "doctor with an edited hook"
+  expect_out "private-text-guard differs from" "doctor with an edited hook"
+  rm "$hook"
+  ln -s "$REPO/claude/hooks/private-text-guard" "$hook"
+  doctor --skip-tools
+  expect_rc 1 "doctor with a linked hook"
+  expect_out "private-text-guard is a link" "doctor with a linked hook"
+  rm "$hook"
+  doctor --skip-tools
+  expect_rc 1 "doctor with no hook"
+  expect_out "private-text-guard is missing: $hook" "doctor with no hook"
+  bootstrap
+  chmod 644 "$hook"
+  doctor --skip-tools
+  expect_rc 1 "doctor with a non-executable hook"
+  expect_out "$hook is not executable" "doctor with a non-executable hook"
+  bootstrap
+  expect_out "made $hook executable" "bootstrap with a non-executable hook"
+
+  echo "-- doctor fails when the installed hook cannot start, and prints no entry"
+  mkdir -p "$SB/nopython"
+  printf '#!/bin/sh\nexit 127\n' > "$SB/nopython/python3"
+  chmod 755 "$SB/nopython/python3"
+  saved_path=$PATH
+  PATH="$SB/nopython:$PATH"
+  doctor --skip-tools
+  PATH=$saved_path
+  expect_rc 1 "doctor with a python3 that cannot run"
+  expect_out "$hook does not start cleanly" "doctor with a python3 that cannot run"
+  expect_out "Claude Code runs commands unchecked when the hook cannot start" "doctor with a python3 that cannot run"
+  if grep -F "$entry" "$OUT" >/dev/null; then fail "doctor printed an entry"; fi
+  printf '#!/bin/sh\necho noise\n' > "$SB/nopython/python3"
+  PATH="$SB/nopython:$PATH"
+  doctor --skip-tools
+  PATH=$saved_path
+  expect_rc 1 "doctor with a hook that prints on a harmless command"
+  expect_out "$hook does not start cleanly" "doctor with a hook that prints on a harmless command"
+  doctor --skip-tools
+  expect_rc 0 "doctor with python3 back"
+  expect_out "  ok    private-text-guard starts" "doctor with python3 back"
+
+  echo "-- settings.json without the hook only warns"
+  edit_settings 'del(.hooks)'
+  doctor --skip-tools
+  expect_rc 0 "doctor without the hook in settings"
+  expect_out "  warn  $s does not run the private-text-guard hook" "doctor without the hook in settings"
+
+  echo "-- existing hooks are kept, in order, and ours is added once"
+  reset_home
+  mkdir -p "$HOME/.claude"
+  printf '%s\n' '{"hooks":{"PreToolUse":[{"matcher":"Write","hooks":[{"type":"command","command":"echo one"}]},{"matcher":"Bash","hooks":[{"type":"command","command":"echo two"},{"type":"command","command":"echo three"}]}],"SessionStart":[{"hooks":[{"type":"command","command":"echo start"}]}]}}' > "$s"
+  cp "$s" "$SB/settings.orig"
+  bootstrap
+  expect_rc 0 "bootstrap over existing hooks"
+  jq -e --slurpfile o "$SB/settings.orig" '
+      .hooks.PreToolUse[0:2] == $o[0].hooks.PreToolUse and (.hooks.PreToolUse | length == 3)
+      and .hooks.SessionStart == $o[0].hooks.SessionStart' "$s" >/dev/null || fail "existing hooks were changed or reordered"
+  assert_guard_hook "$s" "$cmd"
+  assert_backed_up "$HOME/.claude/agentic-backups/*/settings.json*" "$SB/settings.orig" "settings.json"
+  assert_rerun_is_noop
+
+  echo "-- the hook already there under an absolute path is not added again"
+  reset_home
+  mkdir -p "$HOME/.claude"
+  printf '{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"%s"}]}]}}\n' "$hook" > "$s"
+  bootstrap
+  expect_rc 0 "bootstrap with the hook spelled with an absolute path"
+  jq -e '.hooks.PreToolUse | length == 1' "$s" >/dev/null || fail "the hook was added a second time"
+
+  echo "-- hooks of an unexpected shape stop bootstrap with nothing changed"
+  for bad in '{"hooks":[]}' '{"hooks":"x"}' '{"hooks":false}' '{"hooks":{"PreToolUse":{}}}' \
+    '{"hooks":{"PostToolUse":"x"}}' '{"hooks":{"PreToolUse":["x"]}}' '{"hooks":{"PreToolUse":[{"hooks":["x"]}]}}'; do
+    echo "   $bad"
+    reset_home
+    mkdir -p "$HOME/.claude"
+    printf '%s\n' "$bad" > "$s"
+    snapshot "$HOME" > "$SB/home1"
+    bootstrap
+    expect_rc 1 "bootstrap with settings.json $bad"
+    expect_out "Nothing was changed." "bootstrap with settings.json $bad"
+    expect_out "hooks" "bootstrap with settings.json $bad"
+    snapshot "$HOME" > "$SB/home2"
+    diff -u "$SB/home1" "$SB/home2" || fail "bootstrap changed HOME although settings.json is $bad"
+  done
+
+  echo "-- another CLAUDE_DIR, one of them with a space: the command points into it and runs"
+  for bad in "$SB/elsewhere/claude" "$SB/else where/claude"; do
+    reset_home
+    write_private_list
+    export CLAUDE_DIR="$bad"
+    bootstrap
+    expect_rc 0 "bootstrap with CLAUDE_DIR=$bad"
+    [ ! -e "$HOME/.claude" ] || fail "bootstrap created ~/.claude although CLAUDE_DIR is set"
+    assert_copy_of "$bad/hooks/private-text-guard" "$REPO/claude/hooks/private-text-guard" 755
+    case "$bad" in
+      *' '*) s="'$bad'/hooks/private-text-guard" ;;
+      *) s="$bad/hooks/private-text-guard" ;;
+    esac
+    assert_guard_hook "$bad/settings.json" "$s"
+    guard_run "$s" "gh pr create --body $entry"
+    expect_rc 0 "the hook under $bad"
+    expect_out '"permissionDecision": "deny"' "the hook under $bad"
+    assert_rerun_is_noop
+    doctor --skip-tools
+    expect_rc 0 "doctor with CLAUDE_DIR=$bad"
+    expect_out "  ok    settings.json runs private-text-guard" "doctor with CLAUDE_DIR=$bad"
+  done
+  unset CLAUDE_DIR
+}
+
 [ "$#" -gt 0 ] || { echo "usage: setup-tests.sh <case>... | all" >&2; exit 2; }
 if [ "$1" = all ]; then
   set -- fresh-bash fresh-zsh bin-bash migration rc-wiring doctor-links user-rules legacy-backups \
     repo-guards invalid-settings head-migration retired-git-asks nonexistent-dotdot repo-spellings hardlinks rc-safety \
     permission-shapes brew-bundle negative shell-source codex-fresh codex-existing-config \
     codex-config-conflict codex-config-invalid codex-no-python codex-githooks codex-doctor \
-    codex-drift codex-guard codex-off codex-home codex-test-session ws-install
+    codex-drift codex-guard codex-off codex-home codex-test-session ws-install private-text-guard
 fi
 for c in "$@"; do
   case "$c" in
@@ -2344,6 +2537,7 @@ for c in "$@"; do
     codex-home) (case_codex_home) ;;
     codex-test-session) (case_codex_test_session) ;;
     ws-install) (case_ws_install) ;;
+    private-text-guard) (case_private_text_guard) ;;
     *) echo "unknown case: $c" >&2; exit 2 ;;
   esac
   echo "PASS $c"
