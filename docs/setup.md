@@ -34,6 +34,10 @@ install Docker Desktop, Colima or OrbStack yourself. `node` is unpinned. Use `mi
   branch switch in the clone must not change it between bootstraps. After you update `bin/ws`, run
   `./bootstrap.sh` again. If `~/.local/bin` is not on your PATH, bootstrap warns with the
   directory; it does not edit your shell rc for this, so add the directory yourself.
+- Copies the `private-text-guard` hook to `~/.claude/hooks/` with mode 755, then adds it to the
+  PreToolUse hooks in `~/.claude/settings.json`, after the entries already there. While the private
+  list is missing, bootstrap prints one line that says where to create it; it never creates it. See
+  [permissions.md](permissions.md#the-private-text-guard).
 - Adds one marker block to your shell rc.
 
 A rerun with nothing to change creates and modifies nothing.
@@ -53,7 +57,9 @@ Before it changes Claude config or your rc, bootstrap stops if:
 - a file it would replace is a hard link to a file in the repo;
 - `CLAUDE_DIR` has a `.` or `..` after a path component that does not exist yet;
 - an existing, non-empty `~/.claude/settings.json` is not a JSON object, or its `permissions` is not
-  an object whose `allow`, `ask` and `deny` (when present) are arrays of strings.
+  an object whose `allow`, `ask` and `deny` (when present) are arrays of strings;
+- that `settings.json` has a `hooks` that is not an object holding an array per event, or an entry
+  under it that the hook cannot be merged with.
 
 With `--no-brew`, `jq` must be installed up front. Otherwise, if `jq` is missing, the settings
 checks run after the Brewfile installs it, and bootstrap checks again that `jq` is there. Package
@@ -165,6 +171,9 @@ FAIL:
 - `ws`: `~/.local/bin/ws` missing, a link, different from the repo's `bin/ws` or not executable
   (run `./bootstrap.sh`), and, unless `--skip-tools`, `command -v ws` not resolving to it (add
   `~/.local/bin` to your PATH);
+- `private-text-guard`: `~/.claude/hooks/private-text-guard` missing, a link, different from the
+  repo's copy or not executable (run `./bootstrap.sh`), an installed copy that does not start (it
+  runs `/usr/bin/python3`), or a private list that group or others can read;
 - a missing `git`, `gh`, `jq`, `rg`, `fd`, `fzf`, `tmux`, `direnv`, `mise`, `uv`, `go`, `node` or
   `claude`;
 - with `codex` installed: a Codex link (`AGENTS.md`, a skill, an agent) that is missing, broken or
@@ -176,6 +185,8 @@ FAIL:
 
 Warn:
 
+- `settings.json` not running the `private-text-guard` hook, or a private list that is missing,
+  unreadable or has no entries. Doctor never prints an entry;
 - a `Bash(` rule in `allow` that ends in `*)` with no space before the star. It may be yours. Other
   rule types are not flagged;
 - a leftover `*.bak-*` in `~/.claude/skills/` or `~/.claude/agents/`, which Claude loads as a live
@@ -198,7 +209,9 @@ installed.
 `.github/workflows/ci.yml` runs shellcheck, JSON and allowlist lint, and bootstrap and doctor cases
 on `ubuntu-latest` and `macos-latest`. The cases cover a fresh install and a no-op rerun under bash
 and zsh, a migration, and the negative cases. Each runs in a throwaway home with a stub `claude`, and
-doctor runs with `--skip-tools`. Every case runs under the first `bash` on PATH. The `bin-bash` case
+doctor runs with `--skip-tools`. The `private-text-guard` case checks the hook: a fresh install,
+existing hooks kept, a no-op rerun, another `CLAUDE_DIR`, a refused `hooks` shape and the doctor
+checks; the macOS job also runs it under `/bin/bash`. Every case runs under the first `bash` on PATH. The `bin-bash` case
 reruns the fresh and migration cases under `/bin/bash` (3.2 on macOS). On the macOS job a further
 step runs `codex-fresh` and `codex-existing-config` under `/bin/bash` too, so the Codex path is
 covered by bash 3.2. The `codex-*` cases use a stub `codex` and their own throwaway home, never

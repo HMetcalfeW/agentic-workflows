@@ -2,7 +2,8 @@
 # Set up Claude Code config and shell wiring on macOS or Linux; safe to rerun.
 #   ./bootstrap.sh [--no-brew] [--skip-claude-install] [--no-codex] [--git-hooks]
 # Installs the Brewfile and Claude Code, links CLAUDE.md, skills/ and agents/ into
-# $CLAUDE_DIR, merges claude/settings.json into its settings.json, and adds a source
+# $CLAUDE_DIR, merges claude/settings.json and the hooks in claude/hooks into its
+# settings.json, copies private-text-guard to $CLAUDE_DIR/hooks, and adds a source
 # line to your shell rc. When `codex` is installed it also configures Codex the same way
 # (see usage). It also installs bin/ws as a copy at ~/.local/bin/ws, with or without Codex.
 # Anything it replaces is moved to $CLAUDE_DIR/agentic-backups/<stamp>/.
@@ -77,6 +78,10 @@ bin/ws, the workstream queue tool, is always installed as a copy at ~/.local/bin
 without a prompt, so a checkout or branch switch must not change what runs between
 bootstraps. Rerun bootstrap after editing bin/ws. If ~/.local/bin is not on your PATH,
 bootstrap warns; add it yourself (your shell rc is not edited for this).
+
+claude/hooks/private-text-guard is installed as a copy in the Claude directory's hooks/
+and added to the PreToolUse hooks of settings.json. It does nothing until you write its
+list of private strings, which bootstrap never creates (see docs/permissions.md).
 
 Packages are installed with `brew bundle install --no-upgrade`: formulae you
 already have are not upgraded.
@@ -192,6 +197,28 @@ validate_settings() {
         and (["allow", "ask", "deny"] | all(. as $k | ($p | has($k) | not) or ($p[$k] | type == "array" and all(type == "string")))))
   ' "$f" >/dev/null 2>&1 \
     || die "$f: \"permissions\" must be an object whose allow, ask and deny are arrays of strings; fix it, then rerun. $UNCHANGED"
+  jq -e '(.hooks // {}) | type == "object" and all(.[]; type == "array")' "$f" >/dev/null 2>&1 \
+    || die "$f: \"hooks\" must be an object that holds an array per event; fix it, then rerun. $UNCHANGED"
+  # a dry run of the merge, so a shape it cannot handle stops bootstrap here
+  merge_claude_hooks "$f" >/dev/null 2>&1 \
+    || die "$f cannot be merged with the private-text-guard hook (an entry under hooks is not an object?); fix it, then rerun. $UNCHANGED"
+}
+
+# claude_cmd_dir: how the hook command names the Claude directory (the same function is in
+# scripts/doctor.sh). Empty for ~/.claude, where the fragment's ~ form is right; otherwise
+# the absolute path, quoted when a shell would split or expand it.
+claude_cmd_dir() {
+  local d=${CLAUDE_DIR%/}
+  case "$d" in /*) ;; *) d="$PWD/$d" ;; esac
+  [ "$d" != "$HOME/.claude" ] || return 0
+  jq -rn --arg d "$d" 'if ($d | test("^[A-Za-z0-9_./@+-]+$")) then $d else $d | @sh end'
+}
+
+merge_claude_hooks() { # merge_claude_hooks <existing|/dev/stdin>
+  local cdir
+  cdir=$(claude_cmd_dir) || return
+  # shellcheck disable=SC2088  # the literal ~ is what the fragment holds
+  merge_hooks "$REPO/claude/hooks/hooks.fragment.json" "$1" '~/.claude/' "$cdir"
 }
 
 # Older bootstraps left *.bak-* copies in skills/ and agents/, where Claude loads them.
@@ -305,6 +332,8 @@ apply_settings() {
   # in memory, not a temp file: a no-change run must not create anything
   merged=$(merge_settings "$REPO/claude/settings.json" "$user_src" "$retired") \
     || die "could not merge settings; is $settings valid JSON?"
+  merged=$(printf '%s\n' "$merged" | merge_claude_hooks /dev/stdin) \
+    || die "could not add the private-text-guard hook to the settings; is $settings valid JSON?"
   if [ -f "$settings" ]; then
     if [ "$(jq -S . "$settings")" = "$(printf '%s\n' "$merged" | jq -S .)" ]; then
       say "settings already up to date: $settings"; return
@@ -456,13 +485,14 @@ validate_codex_hooks() {
     || die "$f is not a JSON object whose \"hooks\" holds arrays per event; fix or move it, then rerun. $UNCHANGED"
 }
 
-# Keeps every existing hook. A fragment entry is added to its event only if no entry there
-# already runs one of its commands (a leading ~ counts as $HOME). With a CODEX_HOME other
-# than ~/.codex, the fragment's ~/.codex/ commands are rewritten to that directory.
-merge_hooks() { # merge_hooks <fragment> <existing|/dev/null>
-  jq -n --slurpfile frag "$1" --slurpfile user "$2" --arg home "$HOME" --arg cdir "$CODEX_CMD_DIR" '
+# Keeps every existing hook, in order. A fragment entry is added to its event only if no
+# entry there already runs one of its commands (a leading ~ counts as $HOME). With a Codex
+# or Claude directory other than the default, the fragment's commands under <prefix> are
+# rewritten to <dir>.
+merge_hooks() { # merge_hooks <fragment> <existing|/dev/null|/dev/stdin> <prefix> <dir|"">
+  jq -n --slurpfile frag "$1" --slurpfile user "$2" --arg home "$HOME" --arg prefix "$3" --arg cdir "$4" '
     def norm: if startswith("~/") then $home + .[1:] else . end;
-    def place: if $cdir != "" and startswith("~/.codex/") then $cdir + .[8:] else . end;
+    def place: if $cdir != "" and startswith($prefix) then $cdir + .[($prefix | length) - 1:] else . end;
     ($frag[0] | .hooks |= map_values(map(.hooks |= map(if has("command") then .command |= place else . end)))) as $f
     | ($user[0] // {}) as $u
     | reduce ($f.hooks | to_entries[]) as $e ($u;
@@ -482,7 +512,8 @@ prepare_codex_hooks() {
   validate_codex_hooks
   [ -f "$frag" ] || return 0
   [ -s "$f" ] && src=$f
-  HOOKS_MERGED=$(merge_hooks "$frag" "$src") \
+  # shellcheck disable=SC2088  # the literal ~ is what the fragment holds
+  HOOKS_MERGED=$(merge_hooks "$frag" "$src" '~/.codex/' "$CODEX_CMD_DIR") \
     || die "$f cannot be merged with the attribution hook (an entry under hooks is not an object?); fix or move it, then rerun. $UNCHANGED"
 }
 
@@ -785,6 +816,12 @@ apply_copies() {
   done
 }
 
+# private-text-guard does nothing until its list exists; bootstrap never writes the list
+hint_private_list() {
+  local f="${XDG_CONFIG_HOME:-$HOME/.config}/agentic-workflows/private-text"
+  [ -e "$f" ] || say "private-text-guard is idle until you create $f (mode 600, one string per line; see docs/permissions.md)"
+}
+
 # warn_ws_path: ws is installed in ~/.local/bin; saying so is all bootstrap does about PATH
 warn_ws_path() {
   case ":$PATH:" in
@@ -808,6 +845,7 @@ for a in "$REPO"/agents/*.md; do
   [ -e "$a" ] && add_link "$a" "$CLAUDE_DIR/agents/$(basename "$a")"
 done
 if [ -e "$REPO/bin/ws" ]; then add_copy "$REPO/bin/ws" "$HOME/.local/bin/ws" 755; fi
+add_copy "$REPO/claude/hooks/private-text-guard" "$CLAUDE_DIR/hooks/private-text-guard" 755
 if [ "$USE_CODEX" = 1 ] && [ -n "$(codex_bin)" ]; then CODEX_ON=1; plan_codex; fi
 for i in "${!LINK_DST[@]}"; do guard "${LINK_DST[$i]}" "${LINK_SRC[$i]}"; done
 i=0
@@ -863,8 +901,10 @@ mkdir -p "$CLAUDE_DIR"
 park_legacy "$CLAUDE_DIR/skills"
 park_legacy "$CLAUDE_DIR/agents"
 for i in "${!LINK_DST[@]}"; do link "${LINK_SRC[$i]}" "${LINK_DST[$i]}"; done
-apply_settings
+# copies first, so settings never point at a hook that is not there yet
 apply_copies
+apply_settings
+hint_private_list
 if [ -e "$REPO/bin/ws" ]; then warn_ws_path; fi
 
 # Codex config (its links and copies were made above)

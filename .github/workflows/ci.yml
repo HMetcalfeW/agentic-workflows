@@ -40,6 +40,7 @@ jobs:
         run: |
           jq -e . claude/settings.json >/dev/null
           jq -e . .claude-plugin/plugin.json >/dev/null
+          jq -e . claude/hooks/hooks.fragment.json >/dev/null
 
       - name: No raw-prefix globs in allow rules
         run: |
@@ -187,6 +188,9 @@ jobs:
       - name: ws - installed as a copy in ~/.local/bin, with and without Codex
         run: bash .github/ci/setup-tests.sh ws-install
 
+      - name: private-text-guard - installed as a copy, registered once, checked by doctor
+        run: bash .github/ci/setup-tests.sh private-text-guard
+
       # bootstrap.sh and doctor.sh run under /bin/bash, which is 3.2 on macOS runners, so the
       # Codex path (copies, hooks.json merge, config block, arrays) is covered by 3.2 too
       - name: Codex under /bin/bash (3.2 on macOS)
@@ -200,6 +204,12 @@ jobs:
         env:
           BASH_UNDER_TEST: /bin/bash
         run: bash .github/ci/setup-tests.sh ws-install
+
+      - name: private-text-guard under /bin/bash (3.2 on macOS)
+        if: runner.os == 'macOS'
+        env:
+          BASH_UNDER_TEST: /bin/bash
+        run: bash .github/ci/setup-tests.sh private-text-guard
 
   # bin/ws and its unit tests in tests/ use only the standard library. 3.9 is the oldest
   # Python that matters: it is what macOS ships as /usr/bin/python3, and on macOS the suite

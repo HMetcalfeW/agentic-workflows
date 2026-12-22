@@ -1,0 +1,1583 @@
+#!/usr/bin/python3 -I
+"""Claude Code PreToolUse hook (matcher: Bash): private-text-guard.
+
+Refuses git and gh commands that would publish a string from the user's private list,
+${XDG_CONFIG_HOME:-$HOME/.config}/agentic-workflows/private-text. It prints a deny decision
+or nothing, never "allow", and never prints an entry. It is a guard against mistakes, not a
+sandbox: docs/permissions.md says what it checks and what it cannot see.
+
+AGENTIC_GUARD_DEADLINE  test only: a shorter deadline in seconds (never a longer one)
+"""
+import io
+import sys
+
+if __name__ == "__main__":
+    # most commands name neither program: leave before paying for the rest of the imports
+    PAYLOAD = sys.stdin.buffer.read()
+    if b"git" not in PAYLOAD and b"gh" not in PAYLOAD:
+        sys.exit(0)
+    sys.stdin = io.TextIOWrapper(io.BytesIO(PAYLOAD))
+
+import collections
+import json
+import os
+import re
+import signal
+import stat
+import subprocess
+
+DEADLINE = 20.0
+FILE_LIMIT = 5 * 1024 * 1024
+LIST_NAME = os.path.join("agentic-workflows", "private-text")
+
+# gh or git, with or without a path, at the start or after whitespace, an operator, a
+# quote or a paren. A match inside a quoted string is accepted.
+INVOCATION = re.compile(r"""(?<![^\s;&|()<>'"`{!\\])(?:[^\s;&|()<>'"`]*/)?(git|gh)(?=\s|$)""")
+# only for deciding what to do when the parser itself fails
+COARSE_SENDING = re.compile(
+    r"(?<![\w.-])(?:gh\s|git\s[\s\S]*?(?<![\w-])(?:commit|commit-tree|tag|notes|merge|push|revert"
+    r"|cherry-pick|rebase|am|pull|config)(?![\w-]))")
+NAME = r"[A-Za-z_][A-Za-z0-9_]*"
+ASSIGNMENT = re.compile(r"(%s)=([\s\S]*)\Z" % NAME)
+VARIABLE = re.compile(r"\$(?:\{(%s)\}|(%s))" % (NAME, NAME))
+# every name a $ refers to, ${name:-word} and the like included
+REFERENCE = re.compile(r"\$\{?[#!]?(%s)" % NAME)
+ANSI_QUOTED = re.compile(r"((?:\\[\s\S]|[^'\\])*)'")  # the rest of a $'...' string
+TOPLEVEL = "$(git rev-parse --show-toplevel)"
+HEREDOC_WORD = re.compile(r"""[ \t]*\\?(['"]?)([A-Za-z0-9_.+-]+)\1""")
+DECLARE = ("export", "declare", "typeset", "local", "readonly")
+
+WRITING_GIT = ("commit", "commit-tree", "tag", "notes", "merge", "push", "revert",
+               "cherry-pick", "rebase", "am", "pull")
+GIT_OPTIONS_WITH_VALUE = ("-C", "-c", "--git-dir", "--work-tree", "--namespace",
+                          "--config-env", "--super-prefix", "--attr-source")
+GH_READ_GROUPS = ("auth", "status", "version", "help", "search", "browse")
+GH_READ_ACTIONS = ("view", "list", "diff", "checks", "status", "watch", "download", "clone")
+API_FIELD_FLAGS = ("-f", "-F", "--field", "--raw-field")
+PUSH_OPTIONS_WITH_VALUE = ("-o", "--push-option", "--repo", "--receive-pack", "--exec")
+ADD_OPTIONS_WITH_VALUE = ("--chmod", "--pathspec-from-file")
+COMMIT_OPTIONS_WITH_VALUE = ("--message", "--file", "--reuse-message", "--reedit-message",
+                             "--template", "--author", "--date", "--cleanup", "--fixup",
+                             "--squash", "--trailer", "--pathspec-from-file")
+BRACES = re.compile(r"\{.*(,|\.\.).*\}")
+# words that can come before the name of a command
+KEYWORDS = ("if", "then", "elif", "else", "do", "while", "until", "!", "{", "time", "command",
+            "builtin", "exec", "nohup", "env")
+SHELLS = ("bash", "sh", "zsh", "dash", "ksh")
+INTERPRETER = re.compile(r"(python|node|ruby)[0-9.]*\Z")
+GIT_LOCATION = {"GIT_DIR": "--git-dir", "GIT_WORK_TREE": "--work-tree"}
+# the options of gh gist create and gh release create that take a value
+UPLOAD_OPTIONS_WITH_VALUE = ("--desc", "--filename", "--repo", "--notes", "--title", "--notes-file",
+                             "--target", "--discussion-category", "--notes-start-tag")
+# what these take is text, not a file name and not shell code
+MESSAGE_FLAGS = {"git": ("-m", "--message", "--trailer"),
+                 "gh": ("-b", "--body", "-t", "--title", "-n", "--notes", "--subject")}
+# git commands that can put other commits under the name a later push sends
+MOVING_GIT = ("checkout", "switch", "merge", "cherry-pick", "rebase", "reset", "pull", "revert",
+              "tag", "commit-tree", "notes", "am")
+# git commands that make a commit or tag object, which records an identity
+MAKING_GIT = ("commit", "commit-tree", "merge", "revert", "cherry-pick", "rebase", "am", "pull",
+              "notes", "tag")
+BOTH_IDENTITIES = ("GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT")
+# words that say the command may make a directory before going there
+CREATES = re.compile(r"\b(mkdir|init|clone|worktree)\b")
+GROUP_PIPE = re.compile(r"(\)|\}|\bdone|\bfi|\besac)\s*\|(?!\|)")
+SHELL_GROUP_PIPE = re.compile(r"(\)|\}|\bdone|\bfi|\besac)\s*\|\s*(\S*/)?(%s)\b" % "|".join(SHELLS))
+KEPT_GIT_ENV = ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME",
+                "GIT_COMMITTER_EMAIL", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+                "GIT_CONFIG_NOSYSTEM", "GIT_CEILING_DIRECTORIES")
+
+COPY_HINT = "Use the address git itself uses; copy the Signed-off-by line git wrote."
+
+
+class Deadline(BaseException):
+    """Not an Exception, so no handler on the way out can swallow it."""
+
+
+class Unchecked(Exception):
+    """The command could not be checked. The message never holds file or command text."""
+
+
+class Refused(Exception):
+    """The command must not run. The message is the reason, before redaction."""
+
+
+UNKNOWN_DIRECTORY = ("private-text-guard refused this command: the directory of %s is a variable, "
+                     "substitution or glob that could not be expanded, so it cannot be checked. "
+                     "Give a literal path.")
+
+
+# ---- shell words ----
+
+def head(words):
+    """The words from the command's name on."""
+    start = 0
+    while start < len(words) and (words[start][0] in KEYWORDS or ASSIGNMENT.match(words[start][0])):
+        start += 1
+    return words[start:]
+
+
+def resolve(word, base, env):
+    """The path a directory word names, seen from base; None if it cannot be told."""
+    value, unresolved = word
+    if unresolved or any(char in value for char in "*?[{"):
+        return None
+    path = home_path(value, env)
+    if base is None and not os.path.isabs(path):
+        return None
+    return os.path.normpath(os.path.join(base or os.sep, path))
+
+
+class Command:
+    def __init__(self, start, where):
+        self.start = start  # where the commands of its substitutions begin
+        self.where = where  # the directory it runs in, None if that cannot be told
+        self.words = []  # (value, unresolved)
+        self.redirects = []  # (operator, value)
+        self.heredocs = []  # (body, quoted)
+        self.children = []  # the commands of the substitutions inside it
+        self.feeds = None  # the command piped into this one
+        self.after = ""
+
+    def tool(self):
+        words = head(self.words)
+        return words[0][0].rsplit("/", 1)[-1] if words else ""
+
+
+class Lexer:
+    """A tolerant splitter of shell text into commands, following cd as it goes."""
+
+    def __init__(self, text, env, where):
+        self.text = text
+        self.env = env
+        self.where = where
+        self.previous = None
+        self.stack = []
+        self.commands = []
+
+    def snapshot(self):
+        return self.where, self.previous, list(self.stack)
+
+    def restore(self, state):
+        self.where, self.previous, self.stack = state
+
+    def substitute(self, pos, closer):
+        """A substitution is a subshell: read it, then forget where it went."""
+        state = self.snapshot()
+        end = self.run(pos, closer)
+        self.restore(state)
+        return end
+
+    def run(self, pos, closer=None):
+        """Reads commands from pos up to closer (or the end); returns the next position."""
+        text, size = self.text, len(self.text)
+        parts, unresolved, redirect = None, False, ""
+        heredocs, subshells, last = [], [], None
+        command = Command(len(self.commands), self.where)
+
+        def add(value, open_=False):
+            nonlocal parts, unresolved
+            if parts is None:
+                parts = []
+            parts.append(value)
+            unresolved = unresolved or open_
+
+        def flush():
+            nonlocal parts, unresolved, redirect
+            if parts is not None:
+                value = "".join(parts)
+                if redirect:
+                    command.redirects.append((redirect, value))
+                else:
+                    self.assign(command.words, value, unresolved)
+                    command.words.append((value, unresolved))
+                redirect = ""
+            parts, unresolved = None, False
+
+        def end(separator):
+            nonlocal command, redirect, last
+            flush()
+            redirect = ""
+            if command.words or command.redirects or len(self.commands) > command.start:
+                self.finish(command, separator, last)
+                last = command
+            command = Command(len(self.commands), self.where)
+
+        while pos < size:
+            char = text[pos]
+            if char == closer and not subshells:
+                pos += 1
+                break
+            if char in " \t\r":
+                flush()
+                pos += 1
+            elif char == "\\":
+                if text[pos + 1:pos + 2] != "\n":
+                    add(text[pos + 1:pos + 2])
+                pos += 2
+            elif char == "'":
+                close = text.find("'", pos + 1)
+                if close < 0:  # unmatched: it ends the word
+                    pos += 1
+                else:
+                    add(text[pos + 1:close])
+                    pos = close + 1
+            elif char == '"':
+                quoted = self.double(pos + 1)
+                if quoted is None:
+                    pos += 1
+                else:
+                    add(quoted[0], quoted[1])
+                    pos = quoted[2]
+            elif char == "$":
+                value, open_, pos = self.dollar(pos, quoted=False)
+                add(value, open_)
+            elif char == "`":
+                value, open_, pos = self.backtick(pos)
+                add(value, open_)
+            elif char == "#" and parts is None:
+                newline = text.find("\n", pos)
+                pos = size if newline < 0 else newline
+            elif char in "<>" and text[pos + 1:pos + 2] == "(":
+                close = self.substitute(pos + 2, ")")
+                add(text[pos:close])
+                pos = close
+            elif char in "<>":
+                if parts is not None and "".join(parts).isdigit():
+                    parts, unresolved = None, False  # a file descriptor, as in 2>
+                flush()
+                if text.startswith("<<<", pos):
+                    redirect, pos = "<<<", pos + 3
+                elif text.startswith("<<", pos):
+                    pos += 2
+                    strip_tabs = text[pos:pos + 1] == "-"
+                    match = HEREDOC_WORD.match(text, pos + strip_tabs)
+                    if match:
+                        quoted = bool(match.group(1)) or "\\" in match.group(0)
+                        heredocs.append((match.group(2), strip_tabs, quoted, command))
+                        pos = match.end()
+                else:
+                    redirect = char
+                    pos += 2 if text[pos + 1:pos + 2] in ("&", ">", "|") else 1
+            elif text.startswith("((", pos) and self.arithmetic(pos):
+                pos = self.arithmetic(pos)
+            elif char == "&" and text[pos + 1:pos + 2] == ">":
+                flush()
+                pos += 1
+            elif char in ";&|()\n":
+                pair = text[pos:pos + 2]
+                token = pair if pair in ("&&", "||", "|&", ";;") else char
+                end(token)
+                pos += len(token)
+                if token == "(":
+                    subshells.append(self.snapshot())
+                elif token == ")" and subshells:
+                    self.restore(subshells.pop())
+                    command.where = self.where
+                elif token == "\n" and heredocs:
+                    pos = self.skip_heredocs(pos, heredocs, closer)
+                    heredocs, command.start = [], len(self.commands)
+            else:
+                add(char)
+                pos += 1
+        end("")
+        return min(pos, size)
+
+    def finish(self, command, separator, last):
+        command.after = separator
+        command.children = self.commands[command.start:]
+        if last is not None and last.after in ("|", "|&"):
+            command.feeds = last
+        self.commands.append(command)
+        self.forget(head(command.words))
+        if separator not in ("|", "|&", "&") and command.feeds is None:
+            before = self.where
+            self.move(command.words)
+            if self.where != before and last is not None and last.after == "||":
+                self.where = None  # the cd may not have run
+
+    def forget(self, words):
+        """Drops the variables a loop or read assigns, whose values cannot be told."""
+        name = words[0][0] if words else ""
+        if name in ("for", "read"):
+            for value, _ in words[1:2] if name == "for" else words[1:]:
+                self.env[value] = None
+
+    def move(self, words):
+        """Follows cd, pushd and popd."""
+        words = head(words)
+        name = words[0][0] if words else ""
+        if name == "popd" and self.stack:
+            self.where = self.stack.pop()
+        if name not in ("cd", "pushd"):
+            return
+        rest = [word for word in words[1:] if word[0] not in ("-L", "-P", "-e", "--")]
+        if name == "pushd":
+            self.stack.append(self.where)
+        if not rest:
+            target = self.env.get("HOME") if name == "cd" else None
+        elif rest[0][0] == "-":
+            target = self.previous
+        else:
+            target = resolve(rest[0], self.where, self.env)
+            if target and not os.path.isdir(target) and not CREATES.search(self.text):
+                target = self.where  # the cd would fail
+        self.previous, self.where = self.where, target
+
+    def assign(self, before, value, unresolved):
+        match = ASSIGNMENT.match(value)
+        if match and all(word in DECLARE or ASSIGNMENT.match(word) for word, _ in before):
+            # git sees these only when exported; before a command they are that command's own
+            if match.group(1) in GIT_LOCATION and not (before and before[0][0] in DECLARE):
+                return
+            self.env[match.group(1)] = None if unresolved else match.group(2)
+
+    def double(self, pos, closer='"'):
+        """The rest of a "..." string: (value, unresolved, next), or None if unterminated."""
+        text, size = self.text, len(self.text)
+        parts, unresolved = [], False
+        while pos < size:
+            char = text[pos]
+            if char == closer:
+                return "".join(parts), unresolved, pos + 1
+            if char == "\\" and text[pos + 1:pos + 2] in ("$", "`", '"', "\\", "\n"):
+                if text[pos + 1] != "\n":
+                    parts.append(text[pos + 1])
+                pos += 2
+            elif char in "$`":
+                value, open_, pos = (self.dollar(pos, quoted=True) if char == "$"
+                                     else self.backtick(pos))
+                parts.append(value)
+                unresolved = unresolved or open_
+            else:
+                parts.append(char)
+                pos += 1
+        return None
+
+    def backtick(self, pos):
+        if self.where and self.text.startswith("`pwd`", pos):
+            return self.where, False, pos + 5
+        end = self.substitute(pos + 1, "`")
+        return self.text[pos:end], True, end
+
+    def dollar(self, pos, quoted):
+        """The expansion at pos: (value, unresolved, next)."""
+        text = self.text
+        following = text[pos + 1:pos + 2]
+        if following == "(":
+            if self.where and text.startswith("$(pwd)", pos):
+                return self.where, False, pos + 6
+            if self.where and text.startswith(TOPLEVEL, pos):
+                top = self.where
+                while top != os.sep and not os.path.exists(os.path.join(top, ".git")):
+                    top = os.path.dirname(top)
+                return top, False, pos + len(TOPLEVEL)
+            end = self.arithmetic(pos + 1) or self.substitute(pos + 2, ")")
+            return text[pos:end], True, end
+        if following == "'" and not quoted:
+            match = ANSI_QUOTED.match(text, pos + 2)
+            if match:
+                return re.sub(r"\\(['\\])", r"\1", match.group(1)), False, match.end()
+        match = VARIABLE.match(text, pos)
+        if match:
+            name = match.group(1) or match.group(2)
+            value = self.where if name == "PWD" else self.env.get(name)
+            if value is None:
+                return match.group(0), True, match.end()
+            return value, False, match.end()
+        if following and following in "{0123456789?#@*!$-":
+            return text[pos:pos + 2], True, pos + 2
+        return "$", False, pos + 1
+
+    def arithmetic(self, pos):
+        """Where the ((...)) at pos ends, or 0. A << in it starts no heredoc."""
+        close = self.text.find("))", pos + 2) if self.text.startswith("((", pos) else -1
+        return close + 2 if close >= 0 and not INVOCATION.search(self.text[pos:close]) else 0
+
+    def keep(self, command, lines, quoted):
+        """Records a heredoc; unless its word was quoted, the shell runs what it substitutes."""
+        body = "\n".join(lines)
+        command.heredocs.append((body, quoted))
+        if not quoted:
+            inner, start = Lexer(body, self.env, command.where), len(self.commands)
+            inner.commands = self.commands
+            inner.double(0, closer="")
+            command.children += self.commands[start:]
+
+    def skip_heredocs(self, pos, heredocs, closer):
+        text, size = self.text, len(self.text)
+        for word, strip_tabs, quoted, command in heredocs:
+            lines = []
+            while pos < size:
+                end = text.find("\n", pos)
+                end = size if end < 0 else end
+                line = text[pos:end]
+                if strip_tabs:
+                    line = line.lstrip("\t")
+                if line == word:
+                    pos = end + 1
+                    break
+                if closer == ")" and line.startswith(word + ")"):
+                    self.keep(command, lines, quoted)
+                    return end - len(line) + len(word)
+                lines.append(line)
+                pos = end + 1
+            self.keep(command, lines, quoted)
+        return pos
+
+
+# ---- what the command does ----
+
+# command: the one that holds the call; outer: the top-level one around it
+Call = collections.namedtuple("Call", "tool args command outer")
+
+
+def message_values(command):
+    """The indexes of the words that are message text."""
+    tool = command.tool()
+    api = tool == "gh" and gh_positionals(head(command.words)[1:])[0] == "api"
+    flags, found = API_FIELD_FLAGS if api else MESSAGE_FLAGS.get(tool, ()), set()
+    for i, (value, _) in enumerate(command.words):
+        if value in flags or (tool == "git" and re.match(r"-[A-Za-z]*m\Z", value)):
+            found.add(i + 1)
+        elif any(value.startswith(flag + "=") if flag.startswith("--")
+                 else value.startswith(flag) and len(value) > 2 for flag in flags):
+            found.add(i)
+    if api:  # key=@path names a file
+        found = {i for i in found if i < len(command.words) and "=@" not in command.words[i][0]}
+    return found
+
+
+def files_written(command):
+    """The base names of the files its output goes to."""
+    names = [value for op, value in command.redirects if op != "<"]
+    if command.tool() == "tee":
+        names += [value for value, _ in head(command.words)[1:]]
+    return [os.path.basename(name) for name in names]
+
+
+def script_operand(words):
+    """(what a shell with these arguments runs, whether it is code and not a file)."""
+    code, skip = False, False
+    for word in words:
+        if skip:
+            skip = False
+        elif re.match(r"[-+][A-Za-z]*[oO]\Z|--(rcfile|init-file)\Z", word):
+            skip = True  # its value follows
+        elif re.match(r"-[A-Za-z]*n[A-Za-z]*\Z", word):
+            return None, False  # only checks the syntax
+        elif word.startswith(("-", "+")):
+            code = code or bool(re.match(r"-[A-Za-z]*c", word))
+        else:
+            return word, code
+    return "", False
+
+
+def run_files(commands, env):
+    """The base names of the files these commands run as scripts, each with the directories
+    it runs in."""
+    found = {}
+    for command in commands:
+        words, names = [value for value, _ in head(command.words)], []
+        if words and ("/" in words[0] or words[0] in ("sudo", "timeout", "nice")):
+            names = [word for word in words if "/" in word][:1]
+        for i, word in enumerate(words):
+            if os.path.basename(word) in SHELLS or (i == 0 and word in ("source", ".")):
+                operand, code = script_operand(words[i + 1:])
+                if code:
+                    inner = Lexer(operand, dict(env), command.where)
+                    inner.run(0)
+                    for name, places in run_files(inner.commands, env).items():
+                        found.setdefault(name, []).extend(places)
+                elif operand is not None:
+                    names += [operand] if operand else []
+                    names += [value for op, value in command.redirects if op == "<"]
+        for name in names:
+            found.setdefault(os.path.basename(name), []).append(command.where)
+    return found
+
+
+class Parsed:
+    """Every command in the text, those in quoted code and run or fed to a shell included."""
+
+    def __init__(self, text, cwd, env):
+        self.text = text
+        self.env = env
+        self.commands, self.calls, self.words = [], [], []
+        self.walk(text, cwd, None, 0)
+
+    def walk(self, text, where, outer, depth):
+        lexer = Lexer(text, self.env, where)
+        lexer.run(0)
+        fed, outside = set(), text  # fed: the commands whose output or heredoc a shell reads
+        scripts = run_files(lexer.commands, self.env)
+        for command in lexer.commands:
+            if any(word.rsplit("/", 1)[-1] in SHELLS for word, _ in command.words):
+                feeding = [command]
+                while feeding:
+                    source = feeding.pop()
+                    fed.add(source)
+                    feeding += source.children + ([source.feeds] if source.feeds else [])
+            for body, _ in command.heredocs:
+                outside = outside.replace(body, "")
+        every = SHELL_GROUP_PIPE.search(outside)
+        for command in lexer.commands:
+            owner = outer or command
+            self.commands.append(command)
+            tool, start = command.tool(), len(command.words) - len(head(command.words))
+            messages = message_values(command)
+            for i, (value, _) in enumerate(command.words):
+                self.words.append(value)
+                name = value.rsplit("/", 1)[-1].lstrip("!")
+                if name in ("git", "gh") and (tool not in ("git", "gh") or i == start):
+                    before = command.words[:i]
+                    if any(word.rsplit("/", 1)[-1] == "env" for word, _ in before):
+                        for _, word in option_values(before, ("--chdir",), "C", "uS"):
+                            command.where = resolve(word, command.where, self.env)
+                    self.calls.append(Call(name, command.words[i + 1:], command, owner))
+                elif (depth < 4 and i not in messages and re.search(r"[\s;&|()]", value)
+                        and INVOCATION.search(value)):
+                    self.walk(value, command.where, owner, depth + 1)
+            for body, quoted in command.heredocs:
+                if not quoted:
+                    self.words.append(expand(body, self.env))
+                names = files_written(command) + [name for reader in lexer.commands
+                                                  if reader.feeds is command for name in files_written(reader)]
+                places = [place for name in names for place in scripts.get(name, ())]
+                if not places and (every or command in fed):
+                    places = [command.where]
+                for place in dict.fromkeys(places if depth < 4 else ()):
+                    self.walk(body, place, owner, depth + 1)
+            self.words.extend(value for _, value in command.redirects)
+
+
+def git_subcommand(args):
+    i = 0
+    while i < len(args) and args[i][0].startswith("-"):
+        i += 2 if args[i][0] in GIT_OPTIONS_WITH_VALUE else 1
+    if i >= len(args):
+        return "", []
+    name, rest = args[i][0], args[i + 1:]
+    if name == "subtree" and any(value == "push" for value, _ in rest):
+        # it sends commits it makes from HEAD: of its operands only the remote matters
+        rest = rest[[value for value, _ in rest].index("push") + 1:]
+        return "push", split_options(rest, ("--prefix", "--annotate", "--onto"), "Pm", "")[1][:1]
+    return name, rest
+
+
+def git_writes(sub, rest):
+    if sub != "config":
+        return sub in WRITING_GIT
+    values = [value.lower() for value, _ in rest]
+    reading = any(v in ("get", "--get", "--get-all", "--get-regexp", "--list", "-l") for v in values)
+    return not reading and any(v in ("user.email", "user.name") for v in values)
+
+
+def gh_positionals(args):
+    found, i = [], 0
+    while i < len(args) and len(found) < 2:
+        value = args[i][0]
+        if value in ("-R", "--repo", "--hostname"):
+            i += 2
+            continue
+        if not value.startswith("-"):
+            found.append(value)
+        i += 1
+    return found + [""] * (2 - len(found))
+
+
+def api_sends(args):
+    for i, (value, _) in enumerate(args):
+        if value in ("-X", "--method"):
+            method = args[i + 1][0] if i + 1 < len(args) else ""
+        elif value.startswith("--method="):
+            method = value[len("--method="):]
+        elif value.startswith("-X"):
+            method = value[2:].lstrip("=")
+        elif (value in ("--input",) + API_FIELD_FLAGS
+              or value.startswith(("--input=", "--field=", "--raw-field="))
+              or re.match(r"-i?[fF]", value)):
+            return True
+        else:
+            continue
+        if method.upper() != "GET":
+            return True
+    return False
+
+
+def gh_sends(args):
+    group, action = gh_positionals(args)
+    if not group or group in GH_READ_GROUPS:
+        return False
+    if group == "api":
+        return api_sends(args)
+    return action not in GH_READ_ACTIONS
+
+
+# ---- what the command stages by itself ----
+
+# specs: the pathspecs, or [] for the whole repository
+Stage = collections.namedtuple("Stage", "specs untracked forced")
+
+
+def split_options(args, longs, short_value, short_attached):
+    """(option names, operand words) of git add or commit; option values are dropped."""
+    options, operands, i, only_operands = set(), [], 0, False
+    while i < len(args):
+        value = args[i][0]
+        i += 1
+        if only_operands or value == "-" or not value.startswith("-"):
+            operands.append(args[i - 1])
+        elif value == "--":
+            only_operands = True
+        elif value.startswith("--"):
+            name, equals, _ = value.partition("=")
+            options.add(name)
+            i += not equals and name in longs
+        else:
+            for j, letter in enumerate(value[1:], 2):
+                options.add("-" + letter)
+                if letter in short_value:
+                    i += not value[j:]
+                    break
+                if letter in short_attached:
+                    break
+    return options, operands
+
+
+def stage_of(args):
+    """What this git add, or git commit that stages by itself, would put in; else None."""
+    sub, rest = git_subcommand(args)
+    if sub in ("add", "stage"):
+        options, specs = split_options(rest, ADD_OPTIONS_WITH_VALUE, "", "")
+        whole = bool(options & {"-A", "--all", "--no-ignore-removal", "-u", "--update",
+                                "--pathspec-from-file"})
+        if not specs:
+            whole = whole or bool(options & {"-p", "--patch", "-i", "--interactive", "-e", "--edit"})
+        untracked = not options & {"-u", "--update", "-p", "--patch", "-e", "--edit"}
+        forced = bool(options & {"-f", "--force"})
+    elif sub == "commit":
+        options, specs = split_options(rest, COMMIT_OPTIONS_WITH_VALUE, "mFCct", "Su")
+        whole = bool(options & {"-a", "--all", "--pathspec-from-file"})
+        untracked, forced = not options & {"-a", "--all"}, False
+    else:
+        return None
+    # a pathspec whose reach cannot be told, or that names the whole tree, means everything
+    whole = whole or any(unresolved or value in (".", "./") or BRACES.search(value)
+                         for value, unresolved in specs)
+    if whole or specs:
+        return Stage([] if whole else [value for value, _ in specs], untracked, forced)
+    return None
+
+
+# ---- message files ----
+
+def option_values(args, longs, short="", takes_value=""):
+    """(flag, value word) for each use of the long options, or of the short letter."""
+    for i, (value, unresolved) in enumerate(args):
+        following = args[i + 1] if i + 1 < len(args) else ("", False)
+        if value == "--":
+            return
+        for flag in longs:
+            if value == flag:
+                yield flag, following
+            elif value.startswith(flag + "="):
+                yield flag, (value[len(flag) + 1:], unresolved)
+        if not short or len(value) < 2 or value[0] != "-" or value[1] == "-":
+            continue
+        for j, letter in enumerate(value[1:], 2):
+            if letter == short:
+                yield "-" + short, ((value[j:], unresolved) if value[j:] else following)
+            if letter == short or letter in takes_value or not letter.isalpha():
+                break
+
+
+def message_files(tool, args):
+    """(flag, path word) for every argument that names a file gh or git will send."""
+    if tool == "git":
+        sub, rest = git_subcommand(args)
+        if sub in ("commit", "tag"):
+            yield from option_values(rest, ("--file",), "F", "mCctSu")
+        return
+    if not gh_sends(args):
+        return
+    yield from option_values(args, ("--body-file", "--notes-file", "--input"))
+    group, action = gh_positionals(args)
+    if group in ("pr", "issue", "release"):
+        yield from option_values(args, (), "F", "aBbHlmprtTRn")
+    elif group == "api":
+        fields = list(option_values(args, ("--field", "--raw-field")))
+        fields += list(option_values(args, (), "F", "fHqtpX"))
+        fields += list(option_values(args, (), "f", "FHqtpX"))
+        for flag, (value, unresolved) in fields:
+            key_value = value.partition("=")[2]
+            if key_value.startswith("@"):
+                yield flag, (key_value[1:], unresolved)
+    if (group, action) in (("gist", "create"), ("release", "create"), ("release", "upload")):
+        gist = group == "gist"
+        operands = split_options(args, UPLOAD_OPTIONS_WITH_VALUE, "dfR" if gist else "ntFR", "")[1]
+        for value, unresolved in operands[2 if gist else 3:]:  # a release's tag comes first
+            yield "gh %s %s" % (group, action), (value if gist else value.partition("#")[0],
+                                                 unresolved)
+    elif (group, action) == ("gist", "edit"):
+        yield from option_values(args, ("--add",), "a", "df")
+
+
+def edits(tool, values, same):
+    """Whether a program known to write a file it is given would write this one."""
+    if not any(any(map(same, path_candidates(value))) for value in values):
+        return False
+    if tool in ("grep", "rg", "ls"):
+        return False
+    flags = r"-[A-Za-z]*[oO]\Z" if tool in ("curl", "wget") else r"-o\Z"
+    if any(re.match(flags + r"|--output(-document)?\Z", flag) and same(value)
+           for flag, value in zip(values, values[1:])) \
+            or any(re.match("--output(-document)?=", value) and same(value.partition("=")[2])
+                   for value in values):
+        return True
+    if tool in ("sed", "perl"):
+        return any(re.match(r"-[A-Za-z0-9]*i|--in-place", value) for value in values)
+    if tool in ("cp", "mv", "install", "rsync"):
+        return same(([""] + [value for value in values if not value.startswith("-")])[-1])
+    if tool == "dd":
+        return any(value.startswith("of=") and same(value[3:]) for value in values)
+    if tool == "git":
+        return git_subcommand([(value, False) for value in values])[0] in ("checkout", "restore")
+    return tool in ("truncate", "patch", "sponge")
+
+
+def written(commands, full, env):
+    """(written from text that is in the command, what else writes it or None). A file that
+    exists is taken to be only read by any program not known to write it."""
+    by_text, how = False, None
+    for command in commands:
+        def same(word):
+            return os.path.normpath(os.path.join(command.where or os.sep, home_path(word, env))) == full
+
+        words, tool = head(command.words), command.tool()
+        values = [value for value, _ in words[1:]]
+        operands = [value for value in values if not value.startswith("-")]
+        if any(op == ">" and same(value) for op, value in command.redirects) or (
+                tool == "tee" and any(map(same, operands))):
+            literal = not any(unresolved for _, unresolved in words) and all(
+                quoted or (not re.search(r"\$\(|`", body)
+                           and all(env.get(name) is not None for name in REFERENCE.findall(body)))
+                for body, quoted in command.heredocs)
+            if literal and (tool in ("echo", "printf") or (
+                    tool in ("cat", "tee") and command.heredocs and all(map(same, operands)))):
+                by_text = True
+            elif tool in ("cat", "tee") and any(not quoted for _, quoted in command.heredocs):
+                how = "a heredoc that expands a variable or command; quote its end word"
+            else:
+                how = "a redirect or tee from %s" % (tool or "nothing")
+        elif edits(tool, values, same) or (INTERPRETER.match(tool) and any(
+                os.path.basename(full) in text
+                for text in values + [body for body, _ in command.heredocs])):
+            how = tool
+    return by_text, how
+
+
+def matching(base, path):
+    """The files a word can name: itself, and what it matches if it holds a wildcard."""
+    found = [os.path.join(base, path)]
+    if any(char in path for char in "*?["):
+        import glob  # only a wildcard needs it
+
+        try:
+            found += glob.glob(os.path.join(glob.escape(base), path))[:200]
+        except re.error:  # "[z-a]" and the like match nothing
+            pass
+    return found
+
+
+def check_messages(parsed, env, entries):
+    for call in parsed.calls:
+        for flag, (path, unresolved) in message_files(call.tool, call.args):
+            if unresolved:
+                raise Refused("private-text-guard refused this command: the file given to %s holds a "
+                              "variable or command substitution that could not be expanded, so it "
+                              "cannot be checked. Give a literal path." % flag)
+            if path in ("-", "/dev/stdin", "/dev/null"):
+                continue
+            where = location(call, env)[0] if call.tool == "git" else call.command.where
+            path = home_path(path, env)
+            if where is None and not os.path.isabs(path):
+                raise Refused(UNKNOWN_DIRECTORY % ("the file given to %s" % flag))
+            full = os.path.normpath(os.path.join(where or os.sep, path))
+            by_text, how = written(parsed.commands, full, env)
+            found = [name for name in matching(where or os.sep, path) if os.path.isfile(name)]
+            why = ("is written by the same command (%s)" % how if how
+                   else "does not exist yet" if not (found or by_text) else "")
+            if why:
+                raise Refused("private-text-guard refused this command: the file given to %s %s, so "
+                              "it cannot be checked. Write the file in an earlier command."
+                              % (flag, why))
+            for name in found:
+                scan_file(name, entries)
+
+
+# ---- the private list ----
+
+def list_path(env):
+    base = env.get("XDG_CONFIG_HOME") or os.path.join(env.get("HOME") or os.path.expanduser("~"), ".config")
+    return os.path.join(base, LIST_NAME)
+
+
+def load_entries(path):
+    try:
+        with open(path, "rb") as handle:
+            text = handle.read().decode("utf-8-sig")
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    lines = (line.strip() for line in text.split("\n"))
+    return [line for line in lines if line and not line.startswith("#")]
+
+
+def fold(text):
+    """Without regard to case, and with every run of white space as one space."""
+    return " ".join(text.casefold().split())
+
+
+class Entries:
+    def __init__(self, entries):
+        self.entries = entries
+        self.folded = [fold(entry) for entry in entries]
+
+    def possible(self, data):
+        """False only when no entry can be in these bytes: the longest word of each is
+        missing. Bytes know no letter case outside ASCII, so such an entry is always possible."""
+        words = [max(entry.split(), key=len) for entry in self.entries]
+        if not all(word.isascii() for word in words):
+            return True
+        data = data.lower()
+        return any(word.lower().encode() in data for word in words)
+
+    def find(self, text):
+        """The number of the first entry in text, or 0."""
+        folded = fold(text)
+        for number, entry in enumerate(self.folded, 1):
+            if entry in folded:
+                return number
+        return 0
+
+    def refuse_if_in(self, text, place):
+        number = self.find(text)
+        if number:
+            raise Refused("private-text-guard refused this command: entry %d of the private-text list "
+                          "is in %s. Take it out. %s" % (number, place, COPY_HINT))
+
+    def redact(self, reason):
+        """The reason must never hold an entry, not even inside a file name."""
+        for entry in self.entries:
+            pattern = r"\s+".join(map(re.escape, entry.split()))
+            reason = re.sub(pattern, "<redacted>", reason, flags=re.IGNORECASE)
+        for candidate in (reason, "private-text-guard refused this command (details withheld).", "refused"):
+            if not self.find(candidate):
+                return candidate
+        return ""
+
+
+# ---- files named by a publishing command ----
+
+def home_path(text, env):
+    if text == "~" or text.startswith("~/"):
+        return (env.get("HOME") or os.path.expanduser("~")) + text[1:]
+    return os.path.expanduser(text) if text.startswith("~") else text
+
+
+def expand(text, env):
+    return VARIABLE.sub(lambda m: env.get(m.group(1) or m.group(2)) or m.group(0), text)
+
+
+def path_candidates(word):
+    """The ways a word can name a file: bare, --flag=path, -Fpath, key=@path, file#label."""
+    forms = [word]
+    rest = word
+    while "=" in rest:
+        rest = rest.partition("=")[2]
+        forms.append(rest)
+    attached = re.match(r"-[A-Za-z]*?F(.+)\Z", word) or re.match(r"-[A-Za-z](.+)\Z", word)
+    if attached:
+        forms.append(attached.group(1))
+    for form in list(forms):
+        if form.startswith("@"):
+            forms.append(form[1:])
+        if "#" in form:
+            forms.append(form.partition("#")[0])
+    return [form for form in forms if form and len(form) < 4096]
+
+
+def referenced(command):
+    """The variables whose values this command takes."""
+    return set(REFERENCE.findall("\0".join(
+        [value for value, unresolved in command.words if unresolved]
+        + [value for _, value in command.redirects]
+        + [body for body, quoted in command.heredocs if not quoted])))
+
+
+def assigned(command):
+    """The variables this command sets."""
+    found = {m.group(1) for m in (ASSIGNMENT.match(value) for value, _ in command.words) if m}
+    words = [value for value, _ in head(command.words)]
+    if words[:1] in (["for"], ["select"]):
+        found.update(words[1:2])
+    elif words[:1] in (["read"], ["mapfile"], ["readarray"]):
+        found.update(words[1:])
+    elif words[:1] == ["printf"] and "-v" in words[1:-1]:
+        found.add(words[words.index("-v") + 1])
+    return found
+
+
+def publishing_words(parsed, publishing):
+    """(word, command) for what the publishing commands could be sending: their own words
+    and pipeline, their substitutions, and whatever fills a variable any of those takes."""
+    chosen, seen, specs = [], set(), set()
+
+    def add(command):
+        while command is not None and command not in seen:
+            seen.add(command)
+            chosen.append(command)
+            command = command.feeds
+
+    for call in publishing:
+        add(call.command)
+        add(call.outer)
+        name, rest = git_subcommand(call.args) if call.tool == "git" else ("", [])
+        if name == "commit":  # the check of what it stages reads its paths
+            specs.update(map(id, split_options(rest, COMMIT_OPTIONS_WITH_VALUE, "mFCct", "Su")[1]))
+    if GROUP_PIPE.search(parsed.text):
+        for command in parsed.commands:
+            add(command)
+    for command in chosen:  # it grows as it is read
+        for child in command.children:
+            add(child)
+        used = referenced(command)
+        for other in parsed.commands if used else []:
+            if used & assigned(other) or other.tool() == "done":  # done < file fills read
+                add(other)
+    for command in chosen:
+        messages = message_values(command)
+        for i, word in enumerate(command.words):
+            if i not in messages and id(word) not in specs:
+                yield word[0], command
+        for op, value in command.redirects:
+            if op == "<":
+                yield value, command
+
+
+def scan_named(parsed, publishing, env, entries):
+    moved = {}  # git -C also says where its relative paths are
+    for call in publishing:
+        if call.tool == "git":
+            moved.setdefault(call.command, set()).add(location(call, env)[0])
+    seen = set()
+    for word, command in publishing_words(parsed, publishing):
+        for candidate in path_candidates(word):
+            path = home_path(candidate, env)
+            for base in {command.where} | moved.get(command, set()):
+                if base is None and not os.path.isabs(path):
+                    continue
+                full = os.path.join(base or os.sep, path)
+                if full not in seen:
+                    seen.add(full)
+                    for match in matching(base or os.sep, path):
+                        scan_file(match, entries)
+
+
+def scan_file(full, entries, note=""):
+    """Refuses if a regular file holds an entry; anything else is skipped."""
+    try:
+        if not stat.S_ISREG(os.stat(full).st_mode):
+            return
+    except (OSError, ValueError):
+        return
+    try:
+        with open(full, "rb") as handle:
+            content = handle.read(FILE_LIMIT)
+    except OSError:
+        raise Unchecked("a file it would send could not be read")
+    entries.refuse_if_in(content.decode("utf-8", "replace"),
+                         "the file %s%s" % (os.path.basename(full), note))
+
+
+# ---- what git would record or send ----
+
+# a "spot" is [directory, git options...]: where and how to run git
+
+def git_environment(env):
+    """The hook's own environment. Of what the command assigns, git sees only identities and
+    where configuration is, never anything that could pick a program or a library to load."""
+    clean = {k: v for k, v in os.environ.items()
+             if not k.startswith("GIT_") or k in KEPT_GIT_ENV}
+    for key in KEPT_GIT_ENV + ("HOME", "XDG_CONFIG_HOME"):
+        if env.get(key) is None:
+            clean.pop(key, None)
+        else:
+            clean[key] = env[key]
+    path = clean.get("PATH", os.defpath).split(os.pathsep)
+    clean["PATH"] = os.pathsep.join(filter(os.path.isabs, path))
+    # an empty GIT_ALLOW_PROTOCOL forbids every transport, so nothing is ever fetched
+    clean.update(LC_ALL="C", GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0",
+                 GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_PAGER="cat")
+    return clean
+
+
+def run_git(spot, env, *args):
+    argv = ["git", "--no-pager", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+            "-c", "core.quotePath=false", "-C", *spot]
+    try:
+        done = subprocess.run(argv + list(args), env=git_environment(env), stdin=subprocess.DEVNULL,
+                              capture_output=True)
+    except (OSError, ValueError):
+        raise Unchecked("git could not be run")
+    return done.returncode, done.stdout, done.stderr
+
+
+def git(spot, env, *args):
+    code, out, err = run_git(spot, env, *args)
+    return code, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
+
+
+def patch_output(spot, env, entries, *args):
+    """A patch, or "" when no entry can be in it: PATCH reads binary files as text, so a
+    patch can be hundreds of megabytes, far too much to go through line by line."""
+    code, out, _ = run_git(spot, env, *args)
+    if code:
+        raise Unchecked("git %s failed" % args[0])
+    return out.decode("utf-8", "replace") if entries.possible(out) else ""
+
+
+def git_output(spot, env, *args):
+    code, out, _ = git(spot, env, *args)
+    if code:
+        raise Unchecked("git %s failed" % args[0])
+    return out
+
+
+def is_repository(spot, env):
+    code, _, err = git(spot, env, "rev-parse", "--absolute-git-dir")
+    if code and "not a git repository" not in err:
+        raise Unchecked("git could not read a repository")
+    return code == 0
+
+
+def location(call, env):
+    """(directory, --git-dir and --work-tree options) of a git call; directory None if it
+    cannot be told."""
+    directory, chosen, args, i = call.command.where, {}, call.args, 0
+    while i < len(args) and args[i][0].startswith("-"):
+        name, equals, value = args[i][0].partition("=")
+        operand = (value, args[i][1]) if equals else args[i + 1] if i + 1 < len(args) else ("", True)
+        if name == "-C":
+            directory = resolve(operand, directory, env)
+        elif name in ("--git-dir", "--work-tree"):
+            chosen[name] = operand
+        i += 1 if equals or name not in GIT_OPTIONS_WITH_VALUE else 2
+    words = call.command.words
+    for value, unresolved in words[:len(words) - len(head(words))]:  # this command's own
+        variable, _, path = value.partition("=")
+        if variable in GIT_LOCATION:
+            chosen.setdefault(GIT_LOCATION[variable], (path, unresolved))
+    for variable, name in GIT_LOCATION.items():  # and what the text exported
+        if variable in env and env[variable] != os.environ.get(variable):
+            chosen.setdefault(name, (env[variable] or "", env[variable] is None))
+    options = []
+    for name, operand in chosen.items():
+        target = resolve(operand, directory, env)
+        if target is None:
+            return None, []
+        options.append("%s=%s" % (name, target))
+    return directory, options
+
+
+def new_repositories(calls, env):
+    """The directories where this command itself makes a repository (git init or clone)."""
+    found = []
+    for call in calls:
+        sub, rest = git_subcommand(call.args) if call.tool == "git" else ("", [])
+        if sub not in ("init", "clone"):
+            continue
+        directory = location(call, env)[0]
+        operands = split_options(rest, ("--initial-branch", "--template", "--separate-git-dir",
+                                        "--origin", "--depth", "--branch", "--reference", "--config"),
+                                 "bocj", "")[1]
+        if sub == "clone" and operands:
+            url, unresolved = operands[0]
+            name = re.sub(r"(\.git)?/*\Z", "", url).rsplit("/", 1)[-1].rsplit(":", 1)[-1]
+            operands = operands[1:] or [(name, unresolved)]
+        target = resolve(operands[0], directory, env) if operands else directory
+        if target and not os.path.exists(os.path.join(target, ".git")):
+            found.append(target)
+    return found
+
+
+def new_worktrees(calls, env):
+    """(path, directory of the repository) for each `git worktree add` in the command."""
+    found = []
+    for call in calls:
+        sub, rest = git_subcommand(call.args) if call.tool == "git" else ("", [])
+        if sub != "worktree" or not rest[:1] or rest[0][0] != "add":
+            continue
+        directory = location(call, env)[0]
+        operands = split_options(rest[1:], ("--reason",), "bB", "")[1]
+        target = resolve(operands[0], directory, env) if operands else None
+        if target and directory:
+            found.append((target, directory))
+    return found
+
+
+class Places:
+    """Where git would run for each call: an empty stand-in for a repository that the
+    command has yet to make, and the repository itself for a worktree it has yet to add."""
+
+    def __init__(self, parsed, env):
+        self.env = env
+        self.new = new_repositories(parsed.calls, env)
+        self.worktrees = new_worktrees(parsed.calls, env)
+        self.scratch = None
+
+    def of(self, call, sub):
+        """(spot, whether there is a worktree to read), or (None, False) with no repository."""
+        directory, options = location(call, self.env)
+        if directory is None:
+            raise Refused(UNKNOWN_DIRECTORY % ("git %s" % sub))
+        for root in self.new:
+            if directory == root or directory.startswith(root + os.sep):
+                if self.scratch is None:
+                    import tempfile  # only a repository not yet made needs it
+
+                    self.scratch = tempfile.TemporaryDirectory()
+                    git_output([self.scratch.name], self.env, "init", "-q")
+                store = "--git-dir=" + os.path.join(self.scratch.name, ".git")
+                if sub in MAKING_GIT and git([self.scratch.name], self.env, "config", "--name-only",
+                                             "--get-regexp", r"^includeif\.")[0] == 0:
+                    raise Refused("private-text-guard refused this command: your git configuration "
+                                  "has includeIf conditions, so the identity of a repository that "
+                                  "does not exist yet cannot be told. Run git init or git clone in "
+                                  "an earlier command.")
+                if not os.path.isdir(root):
+                    return [os.sep, store], False
+                where = directory if os.path.isdir(directory) else root
+                return [where, store, "--work-tree=" + root], True
+        for path, origin in self.worktrees:
+            if not os.path.isdir(directory) and (directory + os.sep).startswith(path + os.sep):
+                spot = [origin]
+                return (spot, False) if is_repository(spot, self.env) else (None, False)
+        while not os.path.isdir(directory):
+            directory = os.path.dirname(directory)
+        spot = [directory] + options
+        return (spot, True) if is_repository(spot, self.env) else (None, False)
+
+    def close(self):
+        if self.scratch is not None:
+            self.scratch.cleanup()
+
+
+def added_lines(lines):
+    """The added lines of a patch, without their + columns (two or more in a merge)."""
+    columns, in_hunk = 1, False
+    for line in lines:
+        if line.startswith("diff "):
+            in_hunk = False
+        elif line.startswith("@@"):
+            columns, in_hunk = len(line) - len(line.lstrip("@")) - 1, True
+        elif in_hunk and line.startswith("+" * columns):
+            yield line[columns:]
+
+
+PATCH = ("--no-color", "--no-ext-diff", "--no-textconv", "--text", "--no-relative",
+         "--submodule=short", "--ignore-submodules=dirty", "--src-prefix=a/", "--dst-prefix=b/", "-U0")
+# "dirty": git would otherwise run a second git inside each submodule, with its configuration
+NAMES = ("--name-only", "--diff-filter=d", "--no-relative", "--ignore-submodules=dirty")
+
+
+def identities(sub, rest):
+    """The identities git would write into the object this makes; () if it makes none."""
+    if sub not in MAKING_GIT:
+        return ()
+    if sub == "commit":
+        return BOTH_IDENTITIES
+    options, operands = split_options(rest, ("--message", "--file", "--ref"),
+                                      "mFu" if sub == "tag" else "mF", "")
+    if sub == "tag":
+        if options & {"-d", "--delete", "-l", "--list", "-v", "--verify"}:
+            return ()
+        annotated = options & {"-a", "--annotate", "-s", "--sign", "-m", "--message", "-F",
+                               "--file", "-u", "--local-user"}
+        return ("GIT_COMMITTER_IDENT",) if annotated else ()
+    if (options & {"--abort", "--quit", "--show-current-patch", "--edit-todo"}
+            or (sub in ("merge", "pull") and options & {"--ff-only", "--squash", "--no-commit"})
+            or (sub in ("cherry-pick", "revert") and options & {"-n", "--no-commit"})
+            or (sub == "notes" and (not operands or operands[0][0] in ("list", "show", "get-ref")))):
+        return ()
+    return BOTH_IDENTITIES
+
+
+def check_identity(spot, env, entries, variables, tag):
+    for variable in variables:
+        code, out, _ = git(spot, env, "var", variable)
+        # without an identity there is nothing to publish, and git fails by itself
+        if code == 0:
+            who = "tagger" if tag else variable.split("_")[1].lower()
+            entries.refuse_if_in(out, "the %s identity git would record" % who)
+
+
+def check_diff(spot, env, entries, which, place, name_place, specs=()):
+    patch = patch_output(spot, env, entries, "diff", *which, "-p", *PATCH, "--", *specs)
+    entries.refuse_if_in("\n".join(added_lines(patch.split("\n"))), place)
+    entries.refuse_if_in(git_output(spot, env, "diff", *which, *NAMES, "--", *specs), name_place)
+
+
+def check_staged(spot, env, entries):
+    if git_output(spot, env, "rev-parse", "--is-inside-work-tree").strip() != "true":
+        return
+    check_diff(spot, env, entries, ("--cached",), "a line added by a staged change",
+               "the name of a staged file")
+
+
+def specs_inside(spot, env, specs):
+    """The pathspecs that can apply to this repository; one that points outside cannot."""
+    kept = []
+    for spec in specs:
+        code, _, err = git(spot, env, "ls-files", "-z", "--", spec)
+        if code == 0:
+            kept.append(spec)
+        elif "outside repository" not in err:
+            raise Unchecked("git ls-files failed")
+    return kept
+
+
+def without_filters(spot, env):
+    """-c options that switch off every content filter any configuration names, so that
+    comparing the worktree runs nothing the repository chose."""
+    code, out, _ = git(spot, env, "config", "--null", "--name-only", "--get-regexp", r"^filter\.")
+    if code not in (0, 1):
+        raise Unchecked("git config failed")
+    options = []
+    for name in sorted({key[len("filter."):].rsplit(".", 1)[0]
+                        for key in out.split("\0") if key.count(".") >= 2}):
+        if "=" in name or "\ufffd" in name:  # -c could not name it
+            raise Refused("private-text-guard refused this command: a git filter's name cannot be "
+                          "overridden, so the worktree cannot be compared without running it. Run "
+                          "git add in an earlier command, then commit without -a or paths.")
+        for key, value in (("clean", ""), ("smudge", ""), ("process", ""), ("required", "false")):
+            options += ["-c", "filter.%s.%s=%s" % (name, key, value)]
+    return options
+
+
+def check_stage(spot, env, entries, stage):
+    """What `git add` or `git commit` would take from the worktree."""
+    if git_output(spot, env, "rev-parse", "--is-inside-work-tree").strip() != "true":
+        return
+    spot = spot + without_filters(spot, env)
+    specs = [home_path(spec, env) for spec in stage.specs]
+    if specs:
+        specs = specs_inside(spot, env, specs)
+        if not specs:
+            return
+    else:
+        top = git_output(spot, env, "rev-parse", "--show-toplevel").rstrip("\n")
+        spot = [top] + spot[1:]
+    name_place = "the name of a file this command would stage"
+    check_diff(spot, env, entries, (), "a line added by a change this command would stage",
+               name_place, specs)
+    if not stage.untracked:
+        return
+    exclude = [] if stage.forced else ["--exclude-standard"]
+    others = git_output(spot, env, "ls-files", "-z", "--others", *exclude, "--", *specs)
+    for name in filter(None, others.split("\0")):
+        entries.refuse_if_in(name, name_place)
+        path = os.path.join(spot[0], name)
+        if os.path.islink(path):  # git records the target, not what it points at
+            entries.refuse_if_in(os.readlink(path), "a link this command would stage")
+        else:
+            scan_file(path, entries, ", which this command would stage")
+
+
+def check_tags(spot, env, entries, revisions):
+    """The tagger and message of each annotated tag a push names."""
+    for revision in revisions:
+        while (not revision.startswith("-")
+               and git_output(spot, env, "cat-file", "-t", revision).strip() == "tag"):
+            tag = git_output(spot, env, "cat-file", "tag", revision)
+            entries.refuse_if_in(tag, "the tagger or message of the annotated tag %s" % revision[:7])
+            revision = tag.split("\n", 1)[0].partition(" ")[2]  # a tag can tag a tag
+
+
+def push_words(args):
+    """(remote word or None, refspec words, --branches and --tags as asked for)"""
+    target, operands, flags, delete, i = None, [], set(), False, 0
+    while i < len(args):
+        value, unresolved = args[i]
+        i += 1
+        if value in PUSH_OPTIONS_WITH_VALUE:
+            target = args[i] if value == "--repo" and i < len(args) else target
+            i += 1
+        elif value.startswith("--repo="):
+            target = (value[len("--repo="):], unresolved)
+        elif value in ("--all", "--mirror", "--branches"):
+            flags.add("--branches")
+        elif value == "--tags":
+            flags.add("--tags")
+        elif value in ("-d", "--delete"):
+            delete = True
+        elif not value.startswith("-"):
+            operands.append((value, unresolved))
+    if operands:
+        target = operands[0]
+    # a deletion sends nothing: one empty refspec, so that HEAD is not read
+    return target, [("", False)] if delete else operands[1:], flags
+
+
+def moved_to(calls):
+    """What earlier git commands could put HEAD or a branch on, and the branches they name
+    anew from HEAD or from one of those."""
+    words, created = [], set()
+    for call in calls:
+        sub, rest = git_subcommand(call.args) if call.tool == "git" else ("", [])
+        if sub == "worktree" and rest[:1] and rest[0][0] == "add":
+            rest = rest[1:]
+        elif sub not in MOVING_GIT:
+            continue
+        for flag, value in zip(rest, rest[1:]):
+            if flag[0] in ("-b", "-B", "-c", "-C", "--orphan"):
+                created.add(value[0])
+        short = "mF" if sub in ("merge", "tag") else ""
+        words += split_options(rest, ("--message", "--file"), short, "")[1]
+        words += [("@{-1}", False) for value, _ in rest if value == "-"]
+    return words, created
+
+
+def pushed_revisions(spot, env, refspecs, flags, moves):
+    """Each ref the push or an earlier command names, as hashes, and HEAD when nothing is
+    named; with a glob, an unknown name or an unexpanded one, every branch and tag."""
+    moved, created = moves
+    names = [(value[value.startswith("+"):].partition(":")[0], unresolved)
+             for value, unresolved in refspecs]
+    if not names or any(name in created for name, _ in names):  # a new name for HEAD
+        names.insert(0, ("HEAD", False))
+    pushed, flags, hashes = len(names), set(flags), []
+    if any(value in (":", "+:") for value, _ in refspecs):  # every branch the remote has too
+        flags.add("--branches")
+    for i, (name, unresolved) in enumerate(names + moved):
+        if not name or name == "tag" or name == "-":
+            continue
+        if unresolved or any(char in name for char in "*?["):
+            flags |= {"--branches", "--tags"}
+            continue
+        code, out, _ = git(spot, env, "rev-parse", "--verify", "-q", "--end-of-options", name)
+        if code == 0:
+            if out.strip() not in hashes:
+                hashes.append(out.strip())
+        elif i < pushed and name != "HEAD" and name not in created:
+            flags |= {"--branches", "--tags"}
+    return hashes + sorted(flags)
+
+
+def url_key(url):
+    """host/path of a remote URL, without scheme, user, port, letter case or .git."""
+    host, path = re.match(r"(?:[A-Za-z][A-Za-z0-9+.-]*://)?(?:[^/@]*@)?([^/:]*)(?::[0-9]+(?=/))?"
+                          r"[:/]*(.*)\Z", url, re.DOTALL).groups()
+    return (host + "/" + re.sub(r"(\.git)?/*\Z", "", path)).casefold()
+
+
+def published(spot, env, target):
+    """The --remotes options whose commits are already where this push goes."""
+    if target is None:
+        return ["--remotes"]
+    value, unresolved = target
+    if unresolved:
+        return []
+    if value in git_output(spot, env, "remote").split("\n"):
+        return ["--remotes=" + value]
+    found = []
+    _, out, _ = git(spot, env, "config", "--get-regexp", r"^remote\..*\.(url|pushurl)$")
+    for line in out.splitlines():
+        key, _, url = line.partition(" ")
+        if url_key(url) == url_key(value):
+            found.append("--remotes=" + key[len("remote."):key.rindex(".")])
+    return found
+
+
+def check_push(spot, env, entries, revisions, excluded):
+    if not revisions:
+        return
+    check_tags(spot, env, entries, revisions)
+    mark = "private-text-guard-" + os.urandom(12).hex()
+    log = ["log", "--root", "--no-decorate", "--no-show-signature", "--encoding=UTF-8", "--cc"]
+    scope = revisions + (["--not"] + excluded if excluded else []) + ["--"]
+    out = patch_output(spot, env, entries, *log, "-p", *PATCH,
+                       "--format=%%n%s %%h%%n%%an <%%ae>%%n%%cn <%%ce>%%n%%B%%n%s" % (mark, mark), *scope)
+    commit, meta, patch = "", None, []
+
+    def check_patch():
+        entries.refuse_if_in("\n".join(added_lines(patch)),
+                             "the added lines of unpushed commit %s" % commit)
+
+    for line in out.split("\n"):
+        if line.startswith(mark + " "):
+            check_patch()
+            commit, meta, patch = line[len(mark) + 1:], [], []
+        elif line == mark and meta is not None:
+            for text, part in ((meta[0], "author"), (meta[1], "committer"),
+                               ("\n".join(meta[2:]), "message")):
+                entries.refuse_if_in(text, "the %s of unpushed commit %s" % (part, commit))
+            meta = None
+        elif meta is not None:
+            meta.append(line)
+        else:
+            patch.append(line)
+    check_patch()
+
+    names = git_output(spot, env, *log, *NAMES, "--format=%%n%s %%h" % mark, *scope)
+    for line in names.split("\n"):
+        if line.startswith(mark + " "):
+            commit = line[len(mark) + 1:]
+        else:
+            entries.refuse_if_in(line, "a file name in unpushed commit %s" % commit)
+
+
+# ---- the decision ----
+
+def publishes(call):
+    if call.tool == "gh":
+        return gh_sends(call.args)
+    return git_writes(*git_subcommand(call.args))
+
+
+def check_repositories(parsed, env, entries):
+    """Commits, what they stage, and pushes, each where git would really run."""
+    subs = [git_subcommand(call.args) if call.tool == "git" else ("", []) for call in parsed.calls]
+    commits = any(sub == "commit" for sub, _ in subs)
+    places = Places(parsed, env)
+    try:
+        for i, (call, (sub, rest)) in enumerate(zip(parsed.calls, subs)):
+            stage = stage_of(call.args) if commits and call.tool == "git" else None
+            made = identities(sub, rest)
+            if stage or made:
+                spot, worktree = places.of(call, sub)
+                if spot and made:
+                    check_identity(spot, env, entries, made, sub == "tag")
+                if spot and sub == "commit":
+                    check_staged(spot, env, entries)
+                if spot and stage and worktree:
+                    check_stage(spot, env, entries, stage)
+            elif sub == "push":
+                spot = places.of(call, sub)[0]
+                if spot:
+                    target, refspecs, flags = push_words(rest)
+                    revisions = pushed_revisions(spot, env, refspecs, flags, moved_to(parsed.calls[:i]))
+                    check_push(spot, env, entries, revisions, published(spot, env, target))
+    finally:
+        places.close()
+
+
+def check_new_remote(parsed, env, entries):
+    """gh repo create --push sends every branch to a remote that has nothing yet."""
+    for call in parsed.calls:
+        if call.tool != "gh" or gh_positionals(call.args) != ["repo", "create"]:
+            continue
+        if not any(value in ("--push", "--push=true") for value, _ in call.args):
+            continue
+        where = call.command.where
+        for _, source in option_values(call.args, ("--source",), "s", "dghlprt"):
+            where = resolve(source, where, env)
+        if where is None:
+            raise Refused(UNKNOWN_DIRECTORY % "gh repo create")
+        if os.path.isdir(where) and where not in new_repositories(parsed.calls, env) \
+                and is_repository([where], env):
+            revisions = pushed_revisions([where], env, [], {"--branches"}, ([], set()))
+            check_push([where], env, entries, revisions, [])
+
+
+def check(parsed, entries):
+    """Raises Refused or Unchecked."""
+    env = parsed.env
+    publishing = [call for call in parsed.calls if publishes(call)]
+    if publishing or any(call.tool == "gh" for call in parsed.calls):
+        for text in [parsed.text] + parsed.words:
+            entries.refuse_if_in(text, "the command text")
+    if not publishing:
+        return
+    check_messages(parsed, env, entries)
+    scan_named(parsed, publishing, env, entries)
+    check_repositories(parsed, env, entries)
+    check_new_remote(parsed, env, entries)
+
+
+def parse(command, cwd):
+    env = {key: value for key, value in os.environ.items() if key not in ("PWD", "OLDPWD")}
+    return Parsed(command, cwd, env)
+
+
+def deny(reason):
+    signal.setitimer(signal.ITIMER_REAL, 0)
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                             "permissionDecision": "deny",
+                                             "permissionDecisionReason": reason}}))
+
+
+def unchecked(why):
+    return ("private-text-guard could not check this command (%s), and it would publish something, "
+            "so it was not run. Fix that and run it again." % why)
+
+
+def guard(command, cwd):
+    path = list_path(dict(os.environ))
+    entries, parsed = Entries([]), None
+    try:
+        try:
+            entries = Entries(load_entries(path))
+        except (OSError, UnicodeDecodeError):
+            parsed = parse(command, cwd)
+            if any(map(publishes, parsed.calls)):
+                shown = path.replace(os.environ.get("HOME") or os.path.expanduser("~"), "~", 1)
+                deny(unchecked("the private-text list %s could not be read; it must be a readable "
+                               "UTF-8 file" % shown))
+            return
+        if not entries.entries:
+            return
+        parsed = parse(command, cwd)
+        check(parsed, entries)
+    except Refused as refusal:
+        deny(entries.redact(str(refusal)))
+    except Deadline:
+        # no time left to read the command again: the coarse test decides
+        if COARSE_SENDING.search(command):
+            deny(entries.redact(unchecked("it took too long")))
+    except Exception as error:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        publishing = (any(map(publishes, parsed.calls)) if parsed is not None
+                      else bool(COARSE_SENDING.search(command)))
+        if publishing:
+            why = str(error) if isinstance(error, Unchecked) else "unexpected %s" % type(error).__name__
+            deny(entries.redact(unchecked(why)))
+
+
+def on_alarm(signum, frame):
+    raise Deadline()
+
+
+def main():
+    try:
+        data = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+        command = data["tool_input"]["command"]
+        if data["tool_name"] != "Bash" or ("git" not in command and "gh" not in command):
+            return
+        cwd = data.get("cwd") or os.getcwd()
+        if not isinstance(command, str) or not isinstance(cwd, str):
+            return
+    except Exception:
+        return
+    try:
+        seconds = min(float(os.environ.get("AGENTIC_GUARD_DEADLINE") or DEADLINE), DEADLINE)
+    except ValueError:
+        seconds = DEADLINE
+    signal.signal(signal.SIGALRM, on_alarm)
+    signal.setitimer(signal.ITIMER_REAL, max(seconds, 0.001))
+    guard(command, cwd)
+    signal.setitimer(signal.ITIMER_REAL, 0)
+
+
+if __name__ == "__main__":
+    main()

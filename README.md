@@ -46,7 +46,7 @@ In Codex the same skills are `$review`, `$implement` and `$workstream`.
 | `evals/` | Behavioural tests for `/implement` and `/review`, run with `claude plugin eval`. |
 | `Brewfile`, `bootstrap.sh` | The tools and the script that installs everything. |
 | `codex/` | The Codex layer: generated skills and agents, `tiers.json`, command rules, a config block, the attribution hook and git hooks, and tests. |
-| `claude/` | `settings.json` (permissions, plugins), `CLAUDE.md` (global rules), `retired-permissions.json` (rules to remove on upgrade). |
+| `claude/` | `settings.json` (permissions, plugins), `CLAUDE.md` (global rules), `retired-permissions.json` (rules to remove on upgrade), and `hooks/` with `private-text-guard`, which refuses `git` and `gh` commands that would publish a [private string](docs/permissions.md#the-private-text-guard). |
 | `shell/agentic.sh` | `wt <branch>` gives each agent its own git worktree. Also `wtl`, `wtrm`, `ccp`. |
 | `scripts/gen-codex.py` | Writes `codex/agents/` and `codex/skills/` from `agents/` and `skills/`. `--check` fails on drift. |
 | `scripts/doctor.sh` | Pass/fail check of the setup. |
