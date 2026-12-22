@@ -125,11 +125,16 @@ It refuses:
   expanded, holds an entry;
 - a publishing command that names a file holding an entry, in its own words, its pipeline, its
   substitutions or a variable it uses. The text given to `-m`, `--message`, `-b`, `--body`, `-t`,
-  `--title`, `-n`, `--notes`, `--subject` and `--trailer` is not read as a file name;
-- a message file (`--body-file`, `--notes-file`, `--input`, `-F`) that cannot be expanded, does not
-  exist yet, or is written in the same command by anything but a heredoc, `echo` or `printf`. Write
-  it in an earlier command;
-- a file given to `gh gist create` or `gh release upload` that cannot be expanded;
+  `--title`, `-n`, `--notes`, `--subject`, `--trailer` or a `gh api` field without `=@` is not
+  read as a file name. The paths of `git commit` are judged by their added lines, below;
+- a file sent as a message or an upload (`--body-file`, `--notes-file`, `--input`, `-F`, and the
+  files of `gh gist create`, `gh gist edit --add`, `gh release create` and `gh release upload`)
+  that cannot be expanded or does not exist yet;
+- such a file when the same command also writes it: with a redirect or `tee` from anything but a
+  heredoc, `echo` or `printf`; with `sed -i`, `perl -i`, `cp`, `mv`, `install`, `dd`, `truncate`,
+  `patch`, `git checkout`, `git restore` or `-o`/`--output`; or with `python`, `node` or `ruby`
+  whose arguments or heredoc name it. Any other program is taken to only read it. Write the file in
+  an earlier command;
 - a command that makes a commit or tag object when the identity git would record holds an entry:
   `commit`, `commit-tree`, `merge`, `revert`, `cherry-pick`, `rebase`, `am`, `pull`, `notes`, and
   `tag` with `-a`, `-s`, `-m`, `-F` or `-u`. Forms that make nothing, such as `--abort`,
@@ -139,15 +144,18 @@ It refuses:
   only with `git add -f`;
 - `git push` when a commit it would send holds an entry in its author, committer, message, added
   lines or file names, or an annotated tag named in the push does in its tagger or message. It reads
-  HEAD, the refs the push names, and what an earlier `checkout`, `switch`, `merge`, `cherry-pick`,
-  `rebase`, `reset`, `pull`, `revert`, `tag` or `worktree add` in the same command names. For a glob
-  or a name it cannot resolve, it reads every branch and tag;
+  the refs the push names (HEAD when it names none), and what an earlier `checkout`, `switch`,
+  `merge`, `cherry-pick`, `rebase`, `reset`, `pull`, `revert`, `tag` or `worktree add` in the same
+  command names. For a glob or a name it cannot resolve, it reads every branch and tag.
+  `git subtree push` counts as a push of HEAD;
 - `gh repo create --push` on the same grounds, for HEAD and every branch;
 - after `git init` or `git clone` in the same command, the identity git would use in the new
-  directory and the files the command would add from it;
+  directory and the files the command would add from it. A commit there is refused when your git
+  configuration has an `includeIf` condition: run `git init` first;
 - a commit, push or other command above that needs a repository, when its directory (`cd`, `-C`,
-  `--git-dir`, `--work-tree`, `--source`) cannot be told. Literal paths, `$(pwd)`, `$PWD` and
-  variables set from them work; `$(git rev-parse --show-toplevel)` does not;
+  `--git-dir`, `--work-tree`, `--source`, `env -C`) cannot be told. Literal paths, `$(pwd)`,
+  `$PWD`, `$(git rev-parse --show-toplevel)` and variables set from literal paths work; a `cd`
+  after `||` counts as unknown;
 - a publishing command it cannot check: the list is unreadable, git fails, a git filter cannot be
   switched off, or 20 seconds pass.
 
@@ -163,25 +171,22 @@ on disk, and it does not look inside a submodule's worktree.
 
 Limits. It guards against mistakes and is not a sandbox:
 
-- It covers Claude Code only, not Codex or a command you type in a terminal.
+- It covers Claude Code only, not Codex or a command you type in a terminal. It makes no decision
+  if `/usr/bin/python3` cannot start, as with a broken `DEVELOPER_DIR`.
 - It cannot see text that a script or a program builds, an encoded string, `curl`, MCP tools or
-  browser actions.
-- A home path is a poor entry, because ordinary commands contain it.
-- Files and commits are read as they are when the command starts. A file that the same command
-  writes and stages is seen only if its text or source is in the command, and what a `fetch` in the
-  same command would bring is not seen. A branch moved by `git branch -f` or `update-ref` in the
-  same command is read where it was.
-- With `-A`, `-u`, `-a`, `.` or a path it cannot expand, the whole repository is read, even from a
-  subdirectory or with paths beside them.
-- `git push --tags`, `--mirror` and `--follow-tags` do not check tag messages or taggers: one old
-  tag would block every push. A glob refspec reads branches and tags, not other refs such as notes.
-  `git stash` is not checked.
-- It does not follow `git` or `gh` aliases, or read past the first 5 MB of a file. A compressed or
-  encoded binary file is not decoded.
-- It judges the identity git is configured with, so a `-c user.email=` or `--author` override does
-  not lift a refusal over a private configured address.
-- A quoted mention of `git commit`, `git push` or `gh` outside message text counts as a command, so
-  some harmless commands are refused.
+  browser actions. It does not follow `git` or `gh` aliases, read past the first 5 MB of a file or
+  decode a compressed file.
+- Files and branches are read as they are when the command starts, so what the same command
+  writes, fetches or moves with `git branch -f` or `update-ref` can be missed.
+- It can refuse what is harmless: a quoted mention of `git commit`, `git push` or `gh` outside
+  message text; `-A`, `-a` or `.`, which read the whole repository; a fork whose main is behind its
+  upstream, for a commit that is already public; a `-c user.email=` or `--author` override of a
+  private configured address. A home path is a poor entry for the same reason.
+- It does not check `git stash`, the messages of tags sent by `--tags`, `--mirror` or
+  `--follow-tags`, or refs outside branches and tags sent by a glob refspec.
+- Rare shell forms can mislead it: a `cd` in a conditional or function is assumed to have run, and
+  `..` after a symlinked directory is read as text. The quick search of a patch misses an entry
+  that matches only after Unicode case folding, such as one written with ligatures.
 
 ## Limits
 

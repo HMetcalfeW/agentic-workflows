@@ -237,7 +237,7 @@ class FileTests(GuardCase):
         os.mkfifo(str(self.work / "pipe"))
         self.assert_allowed([
             "gh pr create --body-file clean.md",
-            "gh gist create pipe missing.md",
+            "gh pr comment 1 -b x pipe missing.md",
             "git commit -F clean.md",
             "gh pr create --body-file - < clean.md",
         ])
@@ -1139,8 +1139,7 @@ class NothingRunsTests(GuardCase):
         self.assert_allowed(commands, cwd=repo)
         self.assertFalse(self.marker.exists())
         self.file("a.txt", "by %s\n" % PRIVATE, root=repo)
-        self.assert_denied(commands[:2], contains="this command would stage", cwd=repo)
-        self.assert_denied(commands[2:], contains="a.txt", cwd=repo)
+        self.assert_denied(commands, contains="this command would stage", cwd=repo)
         self.assertFalse(self.marker.exists())
 
     def test_a_filter_from_the_global_configuration_is_not_run(self):
@@ -1215,6 +1214,161 @@ class NothingRunsTests(GuardCase):
         self.assert_allowed(["PATH=%s:$PATH git push" % fake.parent,
                              "export PATH=%s; git commit -m x" % fake.parent], cwd=repo)
         self.assertFalse(self.marker.exists())
+
+
+class OrdinaryCommandTests(GuardCase):
+    """Commands that publish nothing private and must not be refused."""
+
+    PR = "gh pr create --title t --body-file body.md"
+
+    def setUp(self):
+        super().setUp()
+        self.file("body.md", "clean\n")
+
+    def topic_repo(self):
+        """main is pushed and clean; the checked-out branch holds the entry."""
+        repo = self.pushed_repo()
+        self.git(repo, "checkout", "-q", "-b", "topic")
+        self.commit(repo, "a.txt", "by %s\n" % PRIVATE)
+        return repo
+
+    def test_brackets_that_are_no_glob(self):
+        self.assert_allowed([
+            "gh api repos/o/r/issues -f body='- [x] done [2024-12-01] *'",
+            "jq -r '.a[2-1]' body.md | gh pr comment 1 --body-file -",
+            "gh api graphql -f query='query { a(b: [\"z-a\"]) }'",
+        ])
+
+    def test_a_program_not_known_to_write_a_file_only_reads_it(self):
+        self.assert_allowed(["%s && %s" % (first, self.PR) for first in (
+            "sed -n 1,5p body.md", "npx markdownlint body.md", "chmod 600 body.md",
+            "cp body.md copy.md", "python3 other.py")])
+
+    def test_a_known_writer_is_named_and_a_missing_file_is_told_apart(self):
+        for first, how in (("sed -i s/a/b/ body.md", "(sed)"), ("python3 fix.py body.md", "(python3)"),
+                           ("cp other.md body.md", "(cp)"), ("git checkout -- body.md", "(git)"),
+                           ("dd if=x of=body.md", "(dd)"),
+                           ("make | tee body.md", "(a redirect or tee from tee)")):
+            self.assert_denied(["%s && %s" % (first, self.PR)],
+                               contains="is written by the same command %s" % how)
+        self.assert_denied(["gh pr create --title t --body-file gone.md"],
+                           contains="does not exist yet")
+
+    def test_only_a_shell_runs_its_heredoc(self):
+        body = "<<'EOF'\nrun cd \"$dir\" && git push\nEOF"
+        self.assert_allowed([
+            "bash scripts/check.sh && gh pr create --title t --body-file - " + body,
+            "gh api repos/o/r/issues -f body='run git commit -F \"$msg\" first'",
+        ])
+        script = "<<'EOF'\ncd \"$dir\" && git push\nEOF"
+        self.assert_denied(["bash " + script,
+                            "cat <<'EOF' | bash\ncd \"$dir\" && git push\nEOF",
+                            "(cat <<'EOF'\ncd \"$dir\" && git push\nEOF\n) | sh"],
+                           contains="could not be expanded")
+
+    def test_head_is_read_only_when_it_is_pushed(self):
+        repo = self.topic_repo()
+        self.assert_allowed(["git push origin main", "git push origin --delete old",
+                             "git push origin :old"], cwd=repo)
+        self.assert_denied(["git push", "git push origin", "git push origin topic",
+                            "git push origin HEAD:other"], contains="unpushed commit", cwd=repo)
+
+    def test_commit_paths_are_judged_by_their_added_lines(self):
+        repo = self.pushed_repo(text="by %s\n" % PRIVATE)
+        self.file("base.txt", "by %s\nmore\n" % PRIVATE, root=repo)
+        self.assert_allowed(["git commit -m x base.txt", "git commit -m x -- base.txt"], cwd=repo)
+        self.file("base.txt", "by %s\nand %s\n" % (PRIVATE, PRIVATE), root=repo)
+        self.assert_denied(["git commit -m x base.txt"], contains="would stage", cwd=repo)
+
+    def test_the_toplevel_substitution_is_followed(self):
+        command = 'cd "$(git rev-parse --show-toplevel)" && git push'
+        repo = self.pushed_repo()
+        (repo / "sub").mkdir()
+        self.assert_allowed([command], cwd=repo / "sub")
+        self.commit(repo, "a.txt", "by %s\n" % PRIVATE)
+        self.assert_denied([command], contains="unpushed commit", cwd=repo / "sub")
+
+
+class LeakTests(GuardCase):
+    def setUp(self):
+        super().setUp()
+        self.file("secret.txt")
+        self.file("clean.md", "clean\n")
+
+    def private_repo(self):
+        repo = self.pushed_repo("private")
+        self.commit(repo, "a.txt", "by %s\n" % PRIVATE)
+        return repo
+
+    def test_an_unquoted_heredoc_expands(self):
+        send = "gh pr comment 1 --body-file - <<%s\n%s\nEOF"
+        self.assert_denied([send % ("EOF", "$(cat secret.txt)"), send % ("EOF", "`cat secret.txt`"),
+                            send % ("EOF", 'say "$(cat secret.txt)"'),
+                            "S=$(cat secret.txt); " + send % ("EOF", "$S")], contains="is in the file")
+        self.assert_allowed([send % ("'EOF'", "$(cat secret.txt)"), send % ("EOF", "$(cat clean.md)"),
+                             "cat > x <<EOF\n$(cat secret.txt)\nEOF\ngh pr comment 1 --body hi"])
+
+    def test_uploads_follow_the_message_file_rule(self):
+        self.assert_denied(["gh gist create missing.md", "gh gist edit abc --add missing.md",
+                            "gh release create v1 missing.bin", "gh release upload v1 'missing.bin#x'",
+                            "tar czf out.tar . && gh release upload v1 out.tar"],
+                           contains="does not exist yet")
+        self.assert_denied(["go build -o clean.md && gh release upload v1 clean.md",
+                            "python3 gen.py clean.md && gh gist create clean.md"],
+                           contains="is written by the same command")
+        self.assert_allowed(["gh release create v1 --title t --notes n clean.md",
+                             "gh release create v1 -d clean.md", "gh release create v1 --generate-notes",
+                             "gh gist create --desc d clean.md", "gh gist create - < clean.md"])
+
+    def test_variables_are_followed_to_the_end(self):
+        send = 'gh pr comment 1 --body "%s"'
+        self.assert_denied([
+            "A=$(cat secret.txt); B=$A; C=$B; " + send % "$C",
+            "B=$(cat secret.txt); " + send % "${B:-none}",
+            "read X < secret.txt; " + send % "$X",
+            'printf -v Y %s "$(cat secret.txt)"; ' + send % "$Y",
+        ], contains="is in the file")
+        self.assert_allowed(["A=$(cat clean.md); B=$A; " + send % "$B",
+                             "X=$(cat secret.txt); " + send % "$Y"])
+
+    def test_include_if_and_a_repository_not_yet_made(self):
+        config = "[user]\n\tname = Public Person\n\temail = %s\n" % PUBLIC
+        (self.home / ".gitconfig").write_text(
+            config + '[includeIf "gitdir:~/x/"]\n\tpath = other\n', encoding="utf-8")
+        command = "git init fresh && git -C fresh commit --allow-empty -m x"
+        self.assert_denied([command], contains="includeIf")
+        self.assert_allowed(["git init fresh"])
+        (self.home / ".gitconfig").write_text(config, encoding="utf-8")
+        self.assert_allowed([command])
+
+    def test_arithmetic_env_and_subtree(self):
+        repo = self.private_repo()
+        self.assert_denied(["((x = 1<<2))\ngit push", "echo $((1<<2))\ngit push",
+                            "git subtree push --prefix=d origin main",
+                            "git subtree push -P d origin main"], contains="unpushed commit", cwd=repo)
+        self.assert_denied(["env -C private git push", "env --chdir=private git push"],
+                           contains="unpushed commit", cwd=self.tmp)
+        self.assert_allowed(["git subtree push --prefix=d origin main", "((x = 1<<2))\ngit push"],
+                            cwd=self.pushed_repo("tidy"))
+
+    def test_an_escaped_quote_in_a_dollar_string(self):
+        self.write_list(LIST + "O'Brien Lane\n")
+        self.entries = self.entries + ["O'Brien Lane"]
+        self.assert_denied(["gh pr comment 1 --body $'at O\\'Brien Lane'"], contains="command text")
+
+    def test_a_cd_that_may_not_run(self):
+        repo = self.private_repo()
+        self.pushed_repo("tidy")
+        self.assert_denied(["true || cd ../tidy; git push"], contains="could not be expanded", cwd=repo)
+        self.assert_denied(["echo x | cd ../tidy; git push"], contains="unpushed commit", cwd=repo)
+
+    def test_git_dir_before_a_command_is_only_its_own(self):
+        repo = self.private_repo()
+        tidy = self.pushed_repo("tidy")
+        self.assert_denied(["GIT_DIR=../tidy/.git git status; git push"],
+                           contains="unpushed commit", cwd=repo)
+        self.assert_denied(["GIT_DIR=../private/.git git push"], contains="unpushed commit", cwd=tidy)
+        self.assert_allowed(["export GIT_DIR=../tidy/.git; git push"], cwd=repo)
 
 
 if __name__ == "__main__":
