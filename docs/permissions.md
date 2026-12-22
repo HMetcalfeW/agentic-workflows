@@ -131,10 +131,11 @@ It refuses:
   files of `gh gist create`, `gh gist edit --add`, `gh release create` and `gh release upload`)
   that cannot be expanded or does not exist yet;
 - such a file when the same command also writes it: with a redirect or `tee` from anything but a
-  heredoc, `echo` or `printf`; with `sed -i`, `perl -i`, `cp`, `mv`, `install`, `dd`, `truncate`,
-  `patch`, `git checkout`, `git restore` or `-o`/`--output`; or with `python`, `node` or `ruby`
-  whose arguments or heredoc name it. Any other program is taken to only read it. Write the file in
-  an earlier command;
+  heredoc, `echo` or `printf`; with `sed -i`, `perl -i`, `cp`, `mv`, `rsync`, `install`, `dd`,
+  `truncate`, `patch`, `sponge`, `git checkout`, `git restore`, `-o`, `-O` or `--output`; or with
+  `python`, `node` or `ruby` whose arguments or heredoc name it. A heredoc counts as one of these
+  too when it expands a variable or command that cannot be told, so quote its end word. Any other
+  program is taken to only read the file. Write the file in an earlier command;
 - a command that makes a commit or tag object when the identity git would record holds an entry:
   `commit`, `commit-tree`, `merge`, `revert`, `cherry-pick`, `rebase`, `am`, `pull`, `notes`, and
   `tag` with `-a`, `-s`, `-m`, `-F` or `-u`. Forms that make nothing, such as `--abort`,
@@ -173,8 +174,9 @@ Limits. It guards against mistakes and is not a sandbox:
 
 - It covers Claude Code only, not Codex or a command you type in a terminal. It makes no decision
   if `/usr/bin/python3` cannot start, as with a broken `DEVELOPER_DIR`.
-- It cannot see text that a script or a program builds, an encoded string, `curl`, MCP tools or
-  browser actions. It does not follow `git` or `gh` aliases, read past the first 5 MB of a file or
+- It reads a shell script that the same command writes with a heredoc and runs, but not one that is
+  already on disk, a Python or other program, or any text a program builds. Nor can it see an
+  encoded string, `curl`, MCP tools or browser actions. It does not follow `git` or `gh` aliases, read past the first 5 MB of a file or
   decode a compressed file.
 - Files and branches are read as they are when the command starts, so what the same command
   writes, fetches or moves with `git branch -f` or `update-ref` can be missed.
@@ -185,8 +187,9 @@ Limits. It guards against mistakes and is not a sandbox:
 - It does not check `git stash`, the messages of tags sent by `--tags`, `--mirror` or
   `--follow-tags`, or refs outside branches and tags sent by a glob refspec.
 - Rare shell forms can mislead it: a `cd` in a conditional or function is assumed to have run, and
-  `..` after a symlinked directory is read as text. The quick search of a patch misses an entry
-  that matches only after Unicode case folding, such as one written with ligatures.
+  `..` after a symlinked directory given to `git -C` is read as text. Function arguments, arrays
+  and a `GIT_DIR` exported in a second step are not followed. The quick search of a patch misses an
+  entry that matches only after Unicode case folding, such as one written with ligatures.
 
 ## Limits
 

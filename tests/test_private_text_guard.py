@@ -1308,6 +1308,38 @@ class LeakTests(GuardCase):
         self.assert_allowed([send % ("'EOF'", "$(cat secret.txt)"), send % ("EOF", "$(cat clean.md)"),
                              "cat > x <<EOF\n$(cat secret.txt)\nEOF\ngh pr comment 1 --body hi"])
 
+    def test_a_script_written_and_run_in_one_command_is_read(self):
+        repo = self.private_repo()
+        for run in ("bash s.sh", "sh -x ./s.sh", "chmod +x s.sh && ./s.sh", "source s.sh", "bash < s.sh"):
+            script = "cat > s.sh <<'EOF'\n%s\nEOF\n" + run
+            self.assert_denied([script % ("gh pr comment 1 --body 'by %s'" % PRIVATE),
+                                script % ("git commit --allow-empty -m 'by %s'" % PRIVATE)],
+                               contains="the command text")
+            self.assert_denied([script % "cd ../private && git push"], contains="unpushed commit")
+        self.assert_denied(["tee /tmp/s.sh <<'EOF' >/dev/null\ngit push\nEOF\ncd %s && bash /tmp/s.sh" % repo,
+                            "bash -c \"$(cat <<'EOF'\ncd ../private && git push\nEOF\n)\"",
+                            "bash <(cat <<'EOF'\ncd ../private && git push\nEOF\n)"], contains="unpushed commit")
+        self.assert_allowed(["cat > notes.txt <<'EOF'\ngh pr comment 1 --body 'by %s'\nEOF\nbash other.sh" % PRIVATE,
+                             "cat > s.sh <<'EOF'\ngh pr comment 1 --body hi\nEOF\nbash s.sh"])
+
+    def test_the_matching_refspec_sends_every_branch(self):
+        repo = self.private_repo()
+        self.git(repo, "checkout", "-q", "-b", "clean", "origin/main")
+        self.assert_denied(["git push origin :", "git push origin +:"], contains="unpushed commit", cwd=repo)
+        self.assert_allowed(["git push origin clean", "git push origin :old"], cwd=repo)
+
+    def test_a_read_in_a_pipeline_forgets_the_value(self):
+        self.assert_denied(["f=clean.md; ls | while read f; do gh pr comment 1 --body-file $f; done"],
+                           contains="could not be expanded")
+
+    def test_more_programs_that_write_a_message_file(self):
+        self.assert_denied([write + " && gh pr edit 3 --body-file clean.md" for write in (
+            "curl -sLo clean.md https://example.com", "wget -O clean.md https://example.com",
+            "rsync secret.txt clean.md", "perl -0pi -e s/a/b/ clean.md", "echo x | sponge clean.md")],
+                           contains="is written by the same command")
+        self.assert_denied(["cat > m.md <<EOF\nCosts $FOO\nEOF\ngh pr comment 1 --body-file m.md"],
+                           contains="quote its end word")
+
     def test_uploads_follow_the_message_file_rule(self):
         self.assert_denied(["gh gist create missing.md", "gh gist edit abc --add missing.md",
                             "gh release create v1 missing.bin", "gh release upload v1 'missing.bin#x'",

@@ -289,19 +289,24 @@ class Lexer:
         if last is not None and last.after in ("|", "|&"):
             command.feeds = last
         self.commands.append(command)
+        self.forget(head(command.words))
         if separator not in ("|", "|&", "&") and command.feeds is None:
             before = self.where
             self.move(command.words)
             if self.where != before and last is not None and last.after == "||":
                 self.where = None  # the cd may not have run
 
-    def move(self, words):
-        """Follows cd, pushd and popd, and forgets what a loop or read assigns."""
-        words = head(words)
+    def forget(self, words):
+        """Drops the variables a loop or read assigns, whose values cannot be told."""
         name = words[0][0] if words else ""
         if name in ("for", "read"):
             for value, _ in words[1:2] if name == "for" else words[1:]:
                 self.env[value] = None
+
+    def move(self, words):
+        """Follows cd, pushd and popd."""
+        words = head(words)
+        name = words[0][0] if words else ""
         if name == "popd" and self.stack:
             self.where = self.stack.pop()
         if name not in ("cd", "pushd"):
@@ -443,8 +448,30 @@ def message_values(command):
     return found
 
 
+def files_written(command):
+    """The base names of the files its output goes to."""
+    names = [value for op, value in command.redirects if op != "<"]
+    if command.tool() == "tee":
+        names += [value for value, _ in head(command.words)[1:]]
+    return [os.path.basename(name) for name in names]
+
+
+def run_files(commands):
+    """The base name of each file these commands run as a script, and the directory it runs in."""
+    found = {}
+    for command in commands:
+        words = [value for value, _ in head(command.words)]
+        names = words[:1] if words and "/" in words[0] else []
+        for i, word in enumerate(words):
+            if os.path.basename(word) in SHELLS or word in ("source", "."):
+                names += [value for value in words[i + 1:] if not value.startswith(("-", "+"))][:1]
+                names += [value for op, value in command.redirects if op == "<"]
+        found.update((os.path.basename(name), command.where) for name in names)
+    return found
+
+
 class Parsed:
-    """Every command in the text, those in quoted code and fed to a shell included."""
+    """Every command in the text, those in quoted code and run or fed to a shell included."""
 
     def __init__(self, text, cwd, env):
         self.text = text
@@ -455,13 +482,18 @@ class Parsed:
     def walk(self, text, where, outer, depth):
         lexer = Lexer(text, self.env, where)
         lexer.run(0)
-        fed = set()  # the commands whose output or heredoc a shell reads
+        fed, outside = set(), text  # fed: the commands whose output or heredoc a shell reads
+        scripts = run_files(lexer.commands)
         for command in lexer.commands:
             if any(word.rsplit("/", 1)[-1] in SHELLS for word, _ in command.words):
-                while command is not None:
-                    fed.add(command)
-                    command = command.feeds
-        every = SHELL_GROUP_PIPE.search(text)
+                feeding = [command]
+                while feeding:
+                    source = feeding.pop()
+                    fed.add(source)
+                    feeding += source.children + ([source.feeds] if source.feeds else [])
+            for body, _ in command.heredocs:
+                outside = outside.replace(body, "")
+        every = SHELL_GROUP_PIPE.search(outside)
         for command in lexer.commands:
             owner = outer or command
             self.commands.append(command)
@@ -482,8 +514,9 @@ class Parsed:
             for body, quoted in command.heredocs:
                 if not quoted:
                     self.words.append(expand(body, self.env))
-                if (every or command in fed) and depth < 4:
-                    self.walk(body, command.where, owner, depth + 1)
+                ran = [name for name in files_written(command) if name in scripts]
+                if (every or ran or command in fed) and depth < 4:
+                    self.walk(body, scripts[ran[0]] if ran else command.where, owner, depth + 1)
             self.words.extend(value for _, value in command.redirects)
 
 
@@ -663,18 +696,20 @@ def edits(tool, values, same):
     """Whether a program known to write a file it is given would write this one."""
     if not any(any(map(same, path_candidates(value))) for value in values):
         return False
-    if any(flag in ("-o", "--output") and same(value) for flag, value in zip(values, values[1:])) \
-            or any(value.startswith("--output=") and same(value[9:]) for value in values):
+    if any(re.match(r"-[A-Za-z]*[oO]\Z|--output(-document)?\Z", flag) and same(value)
+           for flag, value in zip(values, values[1:])) \
+            or any(re.match("--output(-document)?=", value) and same(value.partition("=")[2])
+                   for value in values):
         return True
     if tool in ("sed", "perl"):
-        return any(re.match(r"-[A-Za-z]*i|--in-place", value) for value in values)
-    if tool in ("cp", "mv", "install"):
+        return any(re.match(r"-[A-Za-z0-9]*i|--in-place", value) for value in values)
+    if tool in ("cp", "mv", "install", "rsync"):
         return same(([""] + [value for value in values if not value.startswith("-")])[-1])
     if tool == "dd":
         return any(value.startswith("of=") and same(value[3:]) for value in values)
     if tool == "git":
         return git_subcommand([(value, False) for value in values])[0] in ("checkout", "restore")
-    return tool in ("truncate", "patch")
+    return tool in ("truncate", "patch", "sponge")
 
 
 def written(commands, full, env):
@@ -697,6 +732,8 @@ def written(commands, full, env):
             if literal and (tool in ("echo", "printf") or (
                     tool in ("cat", "tee") and command.heredocs and all(map(same, operands)))):
                 by_text = True
+            elif command.heredocs and tool in ("cat", "tee"):
+                how = "a heredoc that expands a variable or command; quote its end word"
             else:
                 how = "a redirect or tee from %s" % (tool or "nothing")
         elif edits(tool, values, same) or (INTERPRETER.match(tool) and any(
@@ -1286,6 +1323,8 @@ def pushed_revisions(spot, env, refspecs, flags, moves):
     if not names or any(name in created for name, _ in names):  # a new name for HEAD
         names.insert(0, ("HEAD", False))
     pushed, flags, hashes = len(names), set(flags), []
+    if any(value in (":", "+:") for value, _ in refspecs):  # every branch the remote has too
+        flags.add("--branches")
     for i, (name, unresolved) in enumerate(names + moved):
         if not name or name == "tag" or name == "-":
             continue
