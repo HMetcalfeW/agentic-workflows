@@ -274,10 +274,11 @@ hooks_run() {
   ' "$1" >/dev/null 2>&1
 }
 
-# guard_starts <hook>: true when it takes a harmless command, exits 0 and says nothing
+# guard_starts <hook>: true when it takes a harmless command, exits 0 and says nothing. The
+# command names git, so the hook does not leave before it has read its list and the command.
 guard_starts() {
   local out
-  out=$(printf '%s' '{"tool_name":"Bash","tool_input":{"command":"ls"}}' | "$1" 2>&1) && [ -z "$out" ]
+  out=$(printf '%s' '{"tool_name":"Bash","tool_input":{"command":"git status"}}' | "$1" 2>&1) && [ -z "$out" ]
 }
 
 # bootstrap.sh installs the guard as a copy. Its list holds private strings, so nothing
@@ -294,7 +295,7 @@ check_private_text_guard() {
   fi
   if [ -f "$hook" ] && [ -x "$hook" ]; then
     guard_starts "$hook"
-    report fail "private-text-guard starts" "$hook does not start cleanly (is python3 on PATH?); Claude Code runs commands unchecked when the hook cannot start"
+    report fail "private-text-guard starts" "$hook does not start cleanly (can /usr/bin/python3 run?); Claude Code runs commands unchecked when the hook cannot start"
   fi
   if ! has_cmd jq; then
     warn "jq missing: skipping the settings.json hook check"

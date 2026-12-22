@@ -173,7 +173,7 @@ FAIL:
   `~/.local/bin` to your PATH);
 - `private-text-guard`: `~/.claude/hooks/private-text-guard` missing, a link, different from the
   repo's copy or not executable (run `./bootstrap.sh`), an installed copy that does not start (it
-  needs `python3`), or a private list that group or others can read;
+  runs `/usr/bin/python3`), or a private list that group or others can read;
 - a missing `git`, `gh`, `jq`, `rg`, `fd`, `fzf`, `tmux`, `direnv`, `mise`, `uv`, `go`, `node` or
   `claude`;
 - with `codex` installed: a Codex link (`AGENTS.md`, a skill, an agent) that is missing, broken or

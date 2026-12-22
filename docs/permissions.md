@@ -98,9 +98,10 @@ that would publish a string you keep private, such as a personal email address. 
 installs a copy in `~/.claude/hooks/` and adds it to the hooks in `~/.claude/settings.json`. It only
 ever denies or stays silent, and its reason names an entry by number, never by text.
 
-It needs `python3`, 3.9 or later, on the PATH that Claude Code runs hooks with. Claude Code runs
-commands unchecked when the hook cannot start, so `scripts/doctor.sh` runs the installed copy once
-and FAILs if it does not start.
+It runs as `/usr/bin/python3 -I` (3.9 or later; on macOS it comes with the Command Line Tools), so
+a version manager's shim or a project's Python settings cannot break it. Claude Code runs commands
+unchecked when the hook cannot start, so `scripts/doctor.sh` runs the installed copy once and FAILs
+if it does not start.
 
 It does nothing until you write the list. Bootstrap never creates it. Put one literal string on each
 line in `~/.config/agentic-workflows/private-text` (under `$XDG_CONFIG_HOME` if you set it). Blank
@@ -113,23 +114,52 @@ mkdir -p ~/.config/agentic-workflows
 chmod 600 ~/.config/agentic-workflows/private-text
 ```
 
-Then add the strings in an editor. It refuses:
+Then add the strings in an editor. A run of white space, a line break included, counts as one
+space. A "publishing" command below is a `gh` command that sends something, or a `git` command that
+writes (`commit`, `tag`, `merge`, `pull`, `push`, `rebase`, `config user.email` and the like).
+Read-only `git`, such as `git log --author=`, is allowed, so you can still search for a leak.
 
-- a command with `gh`, or a `git` command that writes (`commit`, `tag`, `merge`, `push`, `rebase`,
-  `config user.email` and the like), whose own text holds an entry. Read-only `git`, such as
-  `git log --author=`, is allowed, so you can still search for a leak;
-- a `gh` command that sends something, or a writing `git` command, that names a file holding an
-  entry. This covers a body file written earlier;
-- a message file given as a variable or command substitution that it cannot expand;
-- `git commit` when the author or committer identity, an added staged line or a staged file name
-  holds an entry;
-- `git commit` when what the same command would stage holds one: after `git add`, or with `-a`,
-  `-i`, `-o` or paths, it reads the changes and new files those would take. Ignored files count
-  only with `git add -f`. A file the command does not add is left alone;
-- `git push` when a commit on no remote-tracking branch holds one in its author, committer, message,
-  added lines or file names, or when an annotated tag named in the push holds one in its tagger or
-  message;
-- a sending command it cannot check: the list is unreadable, git fails, or 20 seconds pass.
+It refuses:
+
+- a `gh` or publishing command whose text, or any word of it after quotes and variables are
+  expanded, holds an entry;
+- a publishing command that names a file holding an entry, in its own words, its pipeline, its
+  substitutions or a variable it uses. The text given to `-m`, `--message`, `-b`, `--body`, `-t`,
+  `--title`, `-n`, `--notes`, `--subject` and `--trailer` is not read as a file name;
+- a message file (`--body-file`, `--notes-file`, `--input`, `-F`) that cannot be expanded, does not
+  exist yet, or is written in the same command by anything but a heredoc, `echo` or `printf`. Write
+  it in an earlier command;
+- a file given to `gh gist create` or `gh release upload` that cannot be expanded;
+- a command that makes a commit or tag object when the identity git would record holds an entry:
+  `commit`, `commit-tree`, `merge`, `revert`, `cherry-pick`, `rebase`, `am`, `pull`, `notes`, and
+  `tag` with `-a`, `-s`, `-m`, `-F` or `-u`. Forms that make nothing, such as `--abort`,
+  `--ff-only`, `tag -l` or `notes show`, are not checked;
+- `git commit` when an added staged line or a staged file name holds an entry, or when what the same
+  command would stage does: after `git add`, or with `-a`, `-i`, `-o` or paths. Ignored files count
+  only with `git add -f`;
+- `git push` when a commit it would send holds an entry in its author, committer, message, added
+  lines or file names, or an annotated tag named in the push does in its tagger or message. It reads
+  HEAD, the refs the push names, and what an earlier `checkout`, `switch`, `merge`, `cherry-pick`,
+  `rebase`, `reset`, `pull`, `revert`, `tag` or `worktree add` in the same command names. For a glob
+  or a name it cannot resolve, it reads every branch and tag;
+- `gh repo create --push` on the same grounds, for HEAD and every branch;
+- after `git init` or `git clone` in the same command, the identity git would use in the new
+  directory and the files the command would add from it;
+- a commit, push or other command above that needs a repository, when its directory (`cd`, `-C`,
+  `--git-dir`, `--work-tree`, `--source`) cannot be told. Literal paths, `$(pwd)`, `$PWD` and
+  variables set from them work; `$(git rev-parse --show-toplevel)` does not;
+- a publishing command it cannot check: the list is unreadable, git fails, a git filter cannot be
+  switched off, or 20 seconds pass.
+
+Which commits a push would send depends on its target. For a remote by name, or a URL with the same
+host and path as a configured remote, commits on that remote's tracking branches are left out. For
+any other URL nothing is left out. With no target, a commit on any remote-tracking branch is left
+out, because the hook does not work out which remote git would choose.
+
+The hook runs before you approve the command, so it runs nothing the repository configures: no
+hooks, file system monitor, content filters, text converters, external diff, signing program or
+network transport. It compares the worktree with filters off, so a filtered file is read as it is
+on disk, and it does not look inside a submodule's worktree.
 
 Limits. It guards against mistakes and is not a sandbox:
 
@@ -137,18 +167,21 @@ Limits. It guards against mistakes and is not a sandbox:
 - It cannot see text that a script or a program builds, an encoded string, `curl`, MCP tools or
   browser actions.
 - A home path is a poor entry, because ordinary commands contain it.
-- What a command stages is read when it starts, so a file that the same command writes is seen
-  only if its text or source is in the command. With `-A`, `-u`, `-a`, `.` or a path it cannot
-  expand, the whole repository is read, even from a subdirectory or with paths beside them.
+- Files and commits are read as they are when the command starts. A file that the same command
+  writes and stages is seen only if its text or source is in the command, and what a `fetch` in the
+  same command would bring is not seen. A branch moved by `git branch -f` or `update-ref` in the
+  same command is read where it was.
+- With `-A`, `-u`, `-a`, `.` or a path it cannot expand, the whole repository is read, even from a
+  subdirectory or with paths beside them.
 - `git push --tags`, `--mirror` and `--follow-tags` do not check tag messages or taggers: one old
-  tag would block every push. A tag made by the command itself is checked only in the command text,
-  not for the tagger git is configured with.
-- It does not follow `git` or `gh` aliases, expand globs that name files to send (git's own
-  pathspecs are fine), look inside binary changes in commits, or read past the first 5 MB of a file.
+  tag would block every push. A glob refspec reads branches and tags, not other refs such as notes.
+  `git stash` is not checked.
+- It does not follow `git` or `gh` aliases, or read past the first 5 MB of a file. A compressed or
+  encoded binary file is not decoded.
 - It judges the identity git is configured with, so a `-c user.email=` or `--author` override does
   not lift a refusal over a private configured address.
-- A quoted mention of `git commit`, `git add` or `gh` counts as a command, so some harmless
-  commands are refused.
+- A quoted mention of `git commit`, `git push` or `gh` outside message text counts as a command, so
+  some harmless commands are refused.
 
 ## Limits
 

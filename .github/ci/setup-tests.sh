@@ -2326,7 +2326,7 @@ guard_run() {
 }
 
 case_private_text_guard() {
-  local hook list s bad saved_path entry=private.person@example.com
+  local hook list s bad entry=private.person@example.com
   # shellcheck disable=SC2088  # the literal ~ is what settings.json holds
   local cmd='~/.claude/hooks/private-text-guard'
   new_sandbox
@@ -2403,26 +2403,21 @@ case_private_text_guard() {
   expect_out "made $hook executable" "bootstrap with a non-executable hook"
 
   echo "-- doctor fails when the installed hook cannot start, and prints no entry"
-  mkdir -p "$SB/nopython"
-  printf '#!/bin/sh\nexit 127\n' > "$SB/nopython/python3"
-  chmod 755 "$SB/nopython/python3"
-  saved_path=$PATH
-  PATH="$SB/nopython:$PATH"
+  cp "$hook" "$SB/hook.good"
+  printf '#!/nonexistent/python3 -I\n' > "$hook"
   doctor --skip-tools
-  PATH=$saved_path
-  expect_rc 1 "doctor with a python3 that cannot run"
-  expect_out "$hook does not start cleanly" "doctor with a python3 that cannot run"
-  expect_out "Claude Code runs commands unchecked when the hook cannot start" "doctor with a python3 that cannot run"
+  expect_rc 1 "doctor with a hook whose interpreter is missing"
+  expect_out "$hook does not start cleanly (can /usr/bin/python3 run?)" "doctor with a hook whose interpreter is missing"
+  expect_out "Claude Code runs commands unchecked when the hook cannot start" "doctor with a hook whose interpreter is missing"
   if grep -F "$entry" "$OUT" >/dev/null; then fail "doctor printed an entry"; fi
-  printf '#!/bin/sh\necho noise\n' > "$SB/nopython/python3"
-  PATH="$SB/nopython:$PATH"
+  printf '#!/bin/sh\necho noise\n' > "$hook"
   doctor --skip-tools
-  PATH=$saved_path
   expect_rc 1 "doctor with a hook that prints on a harmless command"
   expect_out "$hook does not start cleanly" "doctor with a hook that prints on a harmless command"
+  cp "$SB/hook.good" "$hook"
   doctor --skip-tools
-  expect_rc 0 "doctor with python3 back"
-  expect_out "  ok    private-text-guard starts" "doctor with python3 back"
+  expect_rc 0 "doctor with the hook back"
+  expect_out "  ok    private-text-guard starts" "doctor with the hook back"
 
   echo "-- settings.json without the hook only warns"
   edit_settings 'del(.hooks)'
