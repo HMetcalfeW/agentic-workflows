@@ -1322,6 +1322,28 @@ class LeakTests(GuardCase):
         self.assert_allowed(["cat > notes.txt <<'EOF'\ngh pr comment 1 --body 'by %s'\nEOF\nbash other.sh" % PRIVATE,
                              "cat > s.sh <<'EOF'\ngh pr comment 1 --body hi\nEOF\nbash s.sh"])
 
+    def test_other_ways_to_run_a_written_script(self):
+        self.private_repo()
+        self.pushed_repo("tidy")
+        script = "cat > s.sh <<'EOF'\ngh pr comment 1 --body 'by %s'\nEOF\n" % PRIVATE
+        self.assert_denied([script + run for run in (
+            "bash -euo pipefail s.sh", "bash --rcfile x s.sh", "sudo ./s.sh", "timeout 9 ./s.sh",
+            "bash -c 'cd tidy; bash ../s.sh'")], contains="the command text")
+        self.assert_denied(["cat <<'EOF' | tee s.sh >/dev/null\ngit push\nEOF\ncd private && bash ../s.sh",
+                            "cat > s.sh <<'EOF'\ngit push\nEOF\n"
+                            "(cd private && bash ../s.sh); (cd tidy && bash ../s.sh)"],
+                           contains="unpushed commit", cwd=self.tmp)
+
+    def test_a_script_that_is_not_run_is_only_text(self):
+        repo = self.pushed_repo("tidy")
+        script = "cat > %s <<'EOF'\ncd \"$1\" && gh pr create -F \"$body\"\nEOF\n"
+        self.assert_allowed([script % "s.sh" + "bash -n s.sh", script % "s.sh" + "sh -n ./s.sh && git status",
+                             script % "notes.md" + "git add . notes.md && git commit -m x"], cwd=repo)
+        self.assert_allowed(["grep -o clean.md x.sh; gh pr edit 3 --body-file %s/clean.md" % self.work,
+                             "ls -lo clean.md; gh pr edit 3 --body-file clean.md"])
+        self.assert_denied(["cat clean.md - > b.md <<'EOF'\nhi\nEOF\ngh pr edit 3 --body-file b.md"],
+                           contains="a redirect or tee from cat")
+
     def test_the_matching_refspec_sends_every_branch(self):
         repo = self.private_repo()
         self.git(repo, "checkout", "-q", "-b", "clean", "origin/main")

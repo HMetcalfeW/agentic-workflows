@@ -174,8 +174,9 @@ Limits. It guards against mistakes and is not a sandbox:
 
 - It covers Claude Code only, not Codex or a command you type in a terminal. It makes no decision
   if `/usr/bin/python3` cannot start, as with a broken `DEVELOPER_DIR`.
-- It reads a shell script that the same command writes with a heredoc and runs, but not one that is
-  already on disk, a Python or other program, or any text a program builds. Nor can it see an
+- It reads a shell script that the same command writes with a heredoc and runs by name, but not one
+  that is moved first or already on disk, a here-string, a Python or other program, or any text a
+  program builds. Nor can it see an
   encoded string, `curl`, MCP tools or browser actions. It does not follow `git` or `gh` aliases, read past the first 5 MB of a file or
   decode a compressed file.
 - Files and branches are read as they are when the command starts, so what the same command

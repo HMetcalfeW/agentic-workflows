@@ -456,17 +456,44 @@ def files_written(command):
     return [os.path.basename(name) for name in names]
 
 
-def run_files(commands):
-    """The base name of each file these commands run as a script, and the directory it runs in."""
+def script_operand(words):
+    """(what a shell with these arguments runs, whether it is code and not a file)."""
+    code, skip = False, False
+    for word in words:
+        if skip:
+            skip = False
+        elif re.match(r"[-+][A-Za-z]*[oO]\Z|--(rcfile|init-file)\Z", word):
+            skip = True  # its value follows
+        elif re.match(r"-[A-Za-z]*n[A-Za-z]*\Z", word):
+            return None, False  # only checks the syntax
+        elif word.startswith(("-", "+")):
+            code = code or bool(re.match(r"-[A-Za-z]*c", word))
+        else:
+            return word, code
+    return "", False
+
+
+def run_files(commands, env):
+    """The base names of the files these commands run as scripts, each with the directories
+    it runs in."""
     found = {}
     for command in commands:
-        words = [value for value, _ in head(command.words)]
-        names = words[:1] if words and "/" in words[0] else []
+        words, names = [value for value, _ in head(command.words)], []
+        if words and ("/" in words[0] or words[0] in ("sudo", "timeout", "nice")):
+            names = [word for word in words if "/" in word][:1]
         for i, word in enumerate(words):
-            if os.path.basename(word) in SHELLS or word in ("source", "."):
-                names += [value for value in words[i + 1:] if not value.startswith(("-", "+"))][:1]
-                names += [value for op, value in command.redirects if op == "<"]
-        found.update((os.path.basename(name), command.where) for name in names)
+            if os.path.basename(word) in SHELLS or (i == 0 and word in ("source", ".")):
+                operand, code = script_operand(words[i + 1:])
+                if code:
+                    inner = Lexer(operand, dict(env), command.where)
+                    inner.run(0)
+                    for name, places in run_files(inner.commands, env).items():
+                        found.setdefault(name, []).extend(places)
+                elif operand is not None:
+                    names += [operand] if operand else []
+                    names += [value for op, value in command.redirects if op == "<"]
+        for name in names:
+            found.setdefault(os.path.basename(name), []).append(command.where)
     return found
 
 
@@ -483,7 +510,7 @@ class Parsed:
         lexer = Lexer(text, self.env, where)
         lexer.run(0)
         fed, outside = set(), text  # fed: the commands whose output or heredoc a shell reads
-        scripts = run_files(lexer.commands)
+        scripts = run_files(lexer.commands, self.env)
         for command in lexer.commands:
             if any(word.rsplit("/", 1)[-1] in SHELLS for word, _ in command.words):
                 feeding = [command]
@@ -514,9 +541,13 @@ class Parsed:
             for body, quoted in command.heredocs:
                 if not quoted:
                     self.words.append(expand(body, self.env))
-                ran = [name for name in files_written(command) if name in scripts]
-                if (every or ran or command in fed) and depth < 4:
-                    self.walk(body, scripts[ran[0]] if ran else command.where, owner, depth + 1)
+                names = files_written(command) + [name for reader in lexer.commands
+                                                  if reader.feeds is command for name in files_written(reader)]
+                places = [place for name in names for place in scripts.get(name, ())]
+                if not places and (every or command in fed):
+                    places = [command.where]
+                for place in dict.fromkeys(places if depth < 4 else ()):
+                    self.walk(body, place, owner, depth + 1)
             self.words.extend(value for _, value in command.redirects)
 
 
@@ -696,7 +727,10 @@ def edits(tool, values, same):
     """Whether a program known to write a file it is given would write this one."""
     if not any(any(map(same, path_candidates(value))) for value in values):
         return False
-    if any(re.match(r"-[A-Za-z]*[oO]\Z|--output(-document)?\Z", flag) and same(value)
+    if tool in ("grep", "rg", "ls"):
+        return False
+    flags = r"-[A-Za-z]*[oO]\Z" if tool in ("curl", "wget") else r"-o\Z"
+    if any(re.match(flags + r"|--output(-document)?\Z", flag) and same(value)
            for flag, value in zip(values, values[1:])) \
             or any(re.match("--output(-document)?=", value) and same(value.partition("=")[2])
                    for value in values):
@@ -732,7 +766,7 @@ def written(commands, full, env):
             if literal and (tool in ("echo", "printf") or (
                     tool in ("cat", "tee") and command.heredocs and all(map(same, operands)))):
                 by_text = True
-            elif command.heredocs and tool in ("cat", "tee"):
+            elif tool in ("cat", "tee") and any(not quoted for _, quoted in command.heredocs):
                 how = "a heredoc that expands a variable or command; quote its end word"
             else:
                 how = "a redirect or tee from %s" % (tool or "nothing")
