@@ -69,13 +69,9 @@
       "mcp__hub__call_read"
     ],
     "ask": [
-      "Bash(git commit*)",
-      "Bash(git push*)",
       "Bash(git reset *)",
       "Bash(git clean *)",
       "Bash(git tag *)",
-      "Bash(git branch -D *)",
-      "Bash(go test *profile*)",
       "Bash(go test *-trace*)",
       "Bash(go test *-outputdir*)",
       "Bash(go vet *-fix*)"

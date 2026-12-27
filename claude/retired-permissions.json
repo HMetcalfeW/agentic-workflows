@@ -27,7 +27,11 @@
     "Bash(git merge *)",
     "Bash(git branch -d *)",
     "Bash(git worktree remove *)",
-    "Bash(git worktree prune*)"
+    "Bash(git worktree prune*)",
+    "Bash(git commit*)",
+    "Bash(git push*)",
+    "Bash(git branch -D *)",
+    "Bash(go test *profile*)"
   ],
   "deny": [
     "Bash(rm -rf /*)",

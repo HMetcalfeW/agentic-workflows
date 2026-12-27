@@ -646,36 +646,42 @@ case_head_migration() {
   expect_out "retired rule Bash(old ask thing) still present" "doctor with a retired ask rule"
 }
 
-# ---- the git asks that were dropped from the shipped policy ----
+# ---- the asks that were dropped from the shipped policy ----
 
 case_retired_git_asks() {
-  local dropped='["Bash(git checkout *)","Bash(git restore *)","Bash(git rebase *)","Bash(git merge *)","Bash(git branch -d *)","Bash(git worktree remove *)","Bash(git worktree prune*)"]'
+  local dropped='["Bash(git checkout *)","Bash(git restore *)","Bash(git rebase *)","Bash(git merge *)","Bash(git branch -d *)","Bash(git worktree remove *)","Bash(git worktree prune*)","Bash(git commit*)","Bash(git push*)","Bash(git branch -D *)","Bash(go test *profile*)"]'
+  local kept='["Bash(git reset *)","Bash(git clean *)","Bash(git tag *)","Bash(go test *-trace*)","Bash(go test *-outputdir*)","Bash(go vet *-fix*)"]'
+  local force='["Bash(git push --force*)","Bash(git push * --force*)","Bash(git push -f*)","Bash(git push * -f*)","Bash(git push -uf*)","Bash(git push * -uf*)","Bash(git push +*)","Bash(git push * +*)"]'
   new_sandbox
   export SHELL=/bin/bash
-  echo "-- the repo no longer ships the seven asks and still retires them"
+  echo "-- the repo no longer ships the eleven asks and still retires them"
   jq -e --argjson d "$dropped" '.permissions.ask as $a | all($d[]; . as $r | $a | any(. == $r) | not)' \
-    claude/settings.json >/dev/null || fail "claude/settings.json still asks for a dropped git command"
+    claude/settings.json >/dev/null || fail "claude/settings.json still asks for a dropped command"
   jq -e --argjson d "$dropped" '.ask as $a | all($d[]; . as $r | $a | any(. == $r))' \
-    claude/retired-permissions.json >/dev/null || fail "claude/retired-permissions.json does not retire all seven"
-  jq -e '.permissions.ask | (any(. == "Bash(git commit*)")) and (any(. == "Bash(git push*)")) and (any(. == "Bash(git branch -D *)")) and (any(. == "Bash(git reset *)")) and (any(. == "Bash(git clean *)")) and (any(. == "Bash(git tag *)"))' \
+    claude/retired-permissions.json >/dev/null || fail "claude/retired-permissions.json does not retire all eleven"
+  jq -e --argjson k "$kept" '.permissions.ask as $a | all($k[]; . as $r | $a | any(. == $r))' \
     claude/settings.json >/dev/null || fail "claude/settings.json lost an ask that must stay"
+  jq -e --argjson f "$force" '.permissions.deny as $deny | all($f[]; . as $r | $deny | any(. == $r))' \
+    claude/settings.json >/dev/null || fail "claude/settings.json lost a force-push deny"
 
-  echo "-- an existing install that has the seven asks"
+  echo "-- an existing install that has the eleven asks and lacks a shipped one"
   mkdir -p "$HOME/.claude"
-  jq -n --argjson d "$dropped" '{permissions: {ask: ($d + ["Bash(git commit*)", "Bash(git push*)", "Bash(kubectl delete *)"])}}' \
+  jq -n --argjson d "$dropped" --argjson k "$kept" '{permissions: {ask: ($d + ($k - ["Bash(git tag *)"]) + ["Bash(kubectl delete *)"])}}' \
     > "$HOME/.claude/settings.json"
   bootstrap
-  expect_rc 0 "bootstrap over the dropped git asks"
-  expect_out "removed 7 retired permission rules" "bootstrap over the dropped git asks"
+  expect_rc 0 "bootstrap over the dropped asks"
+  expect_out "removed 11 retired permission rules" "bootstrap over the dropped asks"
   jq -e --argjson d "$dropped" '.permissions.ask as $a | all($d[]; . as $r | $a | any(. == $r) | not)' \
-    "$HOME/.claude/settings.json" >/dev/null || fail "a dropped git ask is still in settings.json"
-  jq -e '.permissions.ask | (any(. == "Bash(git commit*)")) and (any(. == "Bash(git push*)")) and (any(. == "Bash(kubectl delete *)")) and (any(. == "Bash(git branch -D *)"))' \
-    "$HOME/.claude/settings.json" >/dev/null || fail "bootstrap dropped a kept ask or the user's own ask"
-  jq -e '.permissions.allow | any(. == "Bash(git checkout *)" or . == "Bash(git merge *)") | not' \
-    "$HOME/.claude/settings.json" >/dev/null || fail "a dropped git command was moved into allow"
+    "$HOME/.claude/settings.json" >/dev/null || fail "a dropped ask is still in settings.json"
+  jq -e --argjson k "$kept" '.permissions.ask as $a | all(($k + ["Bash(kubectl delete *)"])[]; . as $r | $a | any(. == $r))' \
+    "$HOME/.claude/settings.json" >/dev/null || fail "bootstrap dropped a kept ask or the user's own ask, or did not add a missing one"
+  jq -e --argjson d "$dropped" '.permissions.allow as $a | all($d[]; . as $r | $a | any(. == $r) | not)' \
+    "$HOME/.claude/settings.json" >/dev/null || fail "a dropped command was moved into allow"
+  jq -e --argjson f "$force" '.permissions.deny as $deny | all($f[]; . as $r | $deny | any(. == $r))' \
+    "$HOME/.claude/settings.json" >/dev/null || fail "a force-push deny is missing from settings.json"
   assert_no_retired_rules "$HOME/.claude/settings.json"
   doctor --skip-tools
-  expect_rc 0 "doctor after dropping the git asks"
+  expect_rc 0 "doctor after dropping the asks"
   assert_rerun_is_noop
 
   echo "-- a fresh install never gets them"
@@ -683,7 +689,9 @@ case_retired_git_asks() {
   bootstrap
   expect_rc 0 "bootstrap on a fresh HOME"
   jq -e --argjson d "$dropped" '.permissions.ask as $a | all($d[]; . as $r | $a | any(. == $r) | not)' \
-    "$HOME/.claude/settings.json" >/dev/null || fail "a fresh install asks for a dropped git command"
+    "$HOME/.claude/settings.json" >/dev/null || fail "a fresh install asks for a dropped command"
+  jq -e --argjson k "$kept" '.permissions.ask as $a | all($k[]; . as $r | $a | any(. == $r))' \
+    "$HOME/.claude/settings.json" >/dev/null || fail "a fresh install lacks an ask that must stay"
 }
 
 # ---- CLAUDE_DIR with ".." through a missing directory ----
@@ -1013,6 +1021,7 @@ assert_codex_config_block() { # needs TOMLPY
   "$TOMLPY" -I -c 'import sys, tomllib
 d = tomllib.load(open(sys.argv[1], "rb"))
 assert d["default_permissions"] == "agentic"
+assert d["approvals_reviewer"] == "auto_review"
 assert d["project_doc_fallback_filenames"] == ["CLAUDE.md"]
 assert d["permissions"]["agentic"]["extends"] == ":workspace"
 assert d["features"]["network_proxy"] is True
@@ -1173,6 +1182,26 @@ assert d["projects"]["/x"]["trust_level"] == "trusted" and d["projects"]["/y z"]
   assert_backed_up '*/home/.codex/config.toml*' "$SB/cfg.old" "the outdated config.toml"
   assert_rerun_is_noop
 
+  echo "-- a block without approvals_reviewer (the previous block) gets it at the top level"
+  grep -v '^approvals_reviewer = ' "$cfg" > "$SB/cfg.old" && cp "$SB/cfg.old" "$cfg"
+  bootstrap
+  expect_rc 0 "bootstrap over a block without approvals_reviewer"
+  expect_out "updated agentic-workflows block in" "bootstrap over a block without approvals_reviewer"
+  assert_codex_config_block
+  assert_config_tail "$SB/cfg.orig"
+  assert_rerun_is_noop
+
+  echo "-- the previous block with approvals_reviewer = \"auto_review\" written into it is updated, with one line"
+  awk '/^approvals_reviewer = /{next} /^# <<< agentic-workflows <<<$/{print "approvals_reviewer = \"auto_review\""} {print}' "$cfg" > "$SB/cfg.old" && cp "$SB/cfg.old" "$cfg"
+  bootstrap
+  expect_rc 0 "bootstrap over the previous block with auto_review in it"
+  expect_out "updated agentic-workflows block in" "bootstrap over the previous block with auto_review in it"
+  assert_codex_config_block
+  assert_config_tail "$SB/cfg.orig"
+  [ "$(grep -c '^approvals_reviewer = ' "$cfg")" -eq 1 ] || fail "config.toml does not set approvals_reviewer exactly once"
+  assert_backed_up '*/home/.codex/config.toml*' "$SB/cfg.old" "the previous block"
+  assert_rerun_is_noop
+
   echo "-- the hook already present with an absolute path is not added again"
   printf '{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"%s/.codex/hooks/strip-attribution"}]}]}}\n' "$HOME" > "$hj"
   cp "$hj" "$SB/hj.orig"
@@ -1183,11 +1212,12 @@ assert d["projects"]["/x"]["trust_level"] == "trusted" and d["projects"]["/y z"]
 }
 
 case_codex_config_conflict() {
-  local kv key cfg
+  local kv key cfg block
   require_toml_python || return 0
   codex_sandbox
   cfg="$HOME/.codex/config.toml"
   for kv in 'default_permissions = ":workspace"' 'sandbox_mode = "workspace-write"' 'project_doc_max_bytes = 1' \
+    'approvals_reviewer = "user"' \
     'project_doc_fallback_filenames = ["X.md"]' '[permissions.agentic.filesystem]
 "~/x" = "read"'; do
     case "$kv" in '['*) key=permissions.agentic ;; *) key=${kv%% *} ;; esac
@@ -1308,6 +1338,26 @@ case_codex_config_conflict() {
   expect_out "sets features.network_proxy inside the agentic-workflows block" "bootstrap with features.network_proxy = false in the block"
   cmp -s "$cfg" "$SB/cfg.orig" || fail "config.toml changed although features.network_proxy was changed inside the block"
 
+  for block in previous current; do
+    echo "-- approvals_reviewer = \"user\" inside the $block block is refused"
+    reset_home
+    mkdir -p "$HOME/.codex"
+    bootstrap
+    expect_rc 0 "first bootstrap run"
+    if [ "$block" = previous ]; then
+      awk '/^approvals_reviewer = /{next} /^# <<< agentic-workflows <<<$/{print "approvals_reviewer = \"user\""} {print}' "$cfg" > "$SB/cfg.edit"
+    else
+      sed 's/^approvals_reviewer = .*/approvals_reviewer = "user"/' "$cfg" > "$SB/cfg.edit"
+    fi
+    cat "$SB/cfg.edit" > "$cfg"
+    cp "$cfg" "$SB/cfg.orig"
+    bootstrap
+    expect_rc 0 "bootstrap with approvals_reviewer = user in the $block block"
+    expect_out "sets approvals_reviewer inside the agentic-workflows block" "bootstrap with approvals_reviewer = user in the $block block"
+    cmp -s "$cfg" "$SB/cfg.orig" || fail "config.toml changed although approvals_reviewer was set to user inside the $block block"
+    [ -z "$(backup_matching '*config.toml*')" ] || fail "config.toml was backed up although nothing was written"
+  done
+
   echo "-- a sub-table of permissions is not a conflict"
   reset_home
   mkdir -p "$HOME/.codex"
@@ -1335,6 +1385,18 @@ case_codex_config_conflict() {
   expect_rc 0 "bootstrap with a conflict next to an installed block"
   expect_out "sets sandbox_mode outside the agentic-workflows block" "bootstrap with a conflict next to an installed block"
   cmp -s "$cfg" "$SB/cfg.orig" || fail "config.toml changed although sandbox_mode conflicts"
+
+  echo "-- back to manual approval: the line removed from the block and set below it is kept"
+  reset_home
+  mkdir -p "$HOME/.codex"
+  bootstrap
+  expect_rc 0 "first bootstrap run"
+  { grep -v '^approvals_reviewer = ' "$cfg"; printf 'approvals_reviewer = "user"\n'; } > "$SB/cfg.new" && cp "$SB/cfg.new" "$cfg"
+  cp "$cfg" "$SB/cfg.orig"
+  bootstrap
+  expect_rc 0 "bootstrap with approvals_reviewer moved out of the block"
+  expect_out "sets approvals_reviewer outside the agentic-workflows block" "bootstrap with approvals_reviewer moved out of the block"
+  cmp -s "$cfg" "$SB/cfg.orig" || fail "config.toml changed although approvals_reviewer conflicts"
 }
 
 case_codex_config_invalid() {

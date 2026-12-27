@@ -22,7 +22,7 @@
 # PreToolUse hook, permissionDecision "allow" only authorizes updatedInput. Codex swaps
 # the rewritten command into the tool call (core/src/tools/registry.rs apply_pre_tool_use)
 # and the exec approval requirement is computed afterwards from that command, so
-# execpolicy "prompt" rules still ask the user. Re-check this when upgrading Codex.
+# execpolicy "prompt" rules still apply. Re-check this when upgrading Codex.
 # Never emit "ask" (unsupported, fails the hook) or "allow" without updatedInput.
 set -u
 

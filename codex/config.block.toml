@@ -1,7 +1,7 @@
 # Inserted by bootstrap into ~/.codex/config.toml between markers.
 #
 # Bootstrap rules:
-# - Insert only when none of these keys exist: default_permissions,
+# - Insert only when none of these keys exist: default_permissions, approvals_reviewer,
 #   project_doc_fallback_filenames, project_doc_max_bytes, any permissions.agentic.*,
 #   features.network_proxy, and sandbox_mode (it forces Codex back to the legacy
 #   sandbox keys and the profile below is ignored).
@@ -9,7 +9,10 @@
 #   below a TOML error (a table defined twice), so bootstrap refuses and leaves the
 #   file alone.
 # - Lines that Codex or you add between the markers (`codex features enable x` writes
-#   features.x = true there) are moved, not dropped, to just below the end marker.
+#   features.x = true there) are moved to just below the end marker. Keys this block
+#   ships and any other permissions.agentic.* line there are replaced by the shipped
+#   lines, except that a changed features.network_proxy or approvals_reviewer there
+#   makes bootstrap refuse and leave the file alone.
 # - Insert at the TOP of the file, before the first [table] header. The block has
 #   no [table] headers, only top-level keys (dotted keys), so it cannot swallow
 #   keys that follow it. Appending at the end of a file with tables would put
@@ -18,6 +21,10 @@
 default_permissions = "agentic"
 project_doc_fallback_filenames = ["CLAUDE.md"]
 project_doc_max_bytes = 65536
+
+# Approval requests go to a reviewer agent instead of to you, so unattended work does not
+# stop at each commit or push. The trade-off: a model, not a person, approves them.
+approvals_reviewer = "auto_review"
 
 permissions.agentic.extends = ":workspace"
 permissions.agentic.description = "Workspace sandbox; credential dirs read-only, .env files denied"

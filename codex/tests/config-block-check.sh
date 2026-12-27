@@ -43,6 +43,7 @@ expect() { # LABEL FILE EXPR WANT
 
 # 1. the fragment alone
 expect "fragment" "$block" 'd["default_permissions"]' '"agentic"'
+expect "fragment" "$block" 'd["approvals_reviewer"]' '"auto_review"'
 expect "fragment" "$block" 'd["project_doc_fallback_filenames"]' '["CLAUDE.md"]'
 expect "fragment" "$block" 'd["project_doc_max_bytes"]' '65536'
 expect "fragment" "$block" 'd["permissions"]["agentic"]["extends"]' '":workspace"'
@@ -76,6 +77,7 @@ EOF
 { cat "$block"; echo; cat "$tmp/existing.toml"; } >"$tmp/merged.toml"
 expect "merged" "$tmp/merged.toml" 'd["model"]' '"gpt-5"'
 expect "merged" "$tmp/merged.toml" 'd["default_permissions"]' '"agentic"'
+expect "merged" "$tmp/merged.toml" 'd["approvals_reviewer"]' '"auto_review"'
 expect "merged" "$tmp/merged.toml" 'd["projects"]["/tmp/example"]["trust_level"]' '"trusted"'
 expect "merged" "$tmp/merged.toml" 'd["permissions"]["other"]["filesystem"]["~/other"]' '"read"'
 expect "merged" "$tmp/merged.toml" 'd["permissions"]["agentic"]["extends"]' '":workspace"'

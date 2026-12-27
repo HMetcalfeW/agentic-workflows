@@ -556,8 +556,8 @@ import re, sys, tomllib
 
 BEGIN = "# >>> agentic-workflows >>>"
 END = "# <<< agentic-workflows <<<"
-TOP_KEYS = ("default_permissions", "project_doc_fallback_filenames", "project_doc_max_bytes", "sandbox_mode")
-SHIPPED_TOP = TOP_KEYS[:3]
+TOP_KEYS = ("default_permissions", "approvals_reviewer", "project_doc_fallback_filenames", "project_doc_max_bytes", "sandbox_mode")
+SHIPPED_TOP = TOP_KEYS[:-1]
 
 
 def refuse(why):
@@ -572,7 +572,7 @@ def parse(text, kind="parse"):
         refuse(kind + " " + str(e))
 
 
-def foreign_statements(region):
+def foreign_statements(region, shipped):
     """Lines between the markers that the shipped block never had (Codex or the user wrote them,
     e.g. `codex features enable x` adds features.x = true after the block's last key)."""
     stmts, buf = [], []
@@ -588,7 +588,10 @@ def foreign_statements(region):
             continue
         top = list(d)
         sub = d[top[0]] if isinstance(d[top[0]], dict) else {}
-        if top[0] in SHIPPED_TOP or (top[0] == "permissions" and list(sub) == ["agentic"]):
+        # who approves is the user's choice: refuse rather than write the shipped value over it
+        if top[0] == "approvals_reviewer" and d[top[0]] != shipped[top[0]]:
+            refuse("inside approvals_reviewer")
+        elif top[0] in SHIPPED_TOP or (top[0] == "permissions" and list(sub) == ["agentic"]):
             pass
         elif top[0] == "features" and list(sub) == ["network_proxy"]:
             if sub["network_proxy"] is not True:
@@ -626,7 +629,7 @@ foreign = []
 if begins:
     b, e = begins[0], ends[0]
     outside = "\n".join(lines[:b] + lines[e + 1:])
-    foreign = foreign_statements(lines[b + 1:e])
+    foreign = foreign_statements(lines[b + 1:e], parse(block))
 moved = [l for st in foreign for l in st]
 d = parse(outside, "markers")
 for k in TOP_KEYS:
