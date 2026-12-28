@@ -12,6 +12,14 @@ To update a branch from `main`, first confirm that the working tree is clean and
 
 For CI, use one watch that blocks, such as `gh pr checks <n> --watch`. When the tool limits how long a command may run, run it in the background with the longest timeout allowed and wait for it to exit. If the watch is cut off, start it again. Checks that are pending, or not reported yet just after a push, are not a failure: wait and watch again. If no check has been reported about ten minutes after the push, return that instead of waiting on. Return each check's conclusion plus the failing job's log trimmed to the failure.
 
+When `command -v doorman` finds doorman and the pull request is on github.com, the watch is `doorman wait --repo <owner/repo> --pr <n> --base <base> --head <full head SHA> --phase review --timeout 9m` instead. Take the repository, base and head from `gh pr view <n> --json url,baseRefName,headRefOid`, except that after a push of your own in this run the head is `git rev-parse HEAD`. doorman only does the waiting: whenever it exits, run `gh pr checks <n>` and report the checks from that, never from doorman's result. Then, by its exit code:
+
+- 13 to 16 (head moved, merged or closed): stop waiting, and name the head the listed checks belong to, because `gh pr checks` shows the pull request's current one. The one exception is 13 while `gh pr view` still shows the head you just replaced: GitHub has not caught up, so start the wait again.
+- 124 (timed out) with checks still pending: start it again, as often as it takes. With no check reported, return that instead: one wait covers the ten-minute limit above.
+- Otherwise: if checks are pending or none is reported yet, finish with `gh pr checks <n> --watch`. A failed check or a denied command is a failed step; a non-zero exit from `doorman`, or from `gh pr checks` while checks are pending or not yet reported, is not.
+
+Unless the code is 0, also return it with doorman's `outcome` and `blocked_by`, or its error message.
+
 Change a work queue only through `ws`, with the `--as` name in your brief.
 
 Never edit files, resolve a merge conflict, rebase, force-push, tag, release, push to `main`, merge a PR, mark one ready, approve or dismiss a review, use `ws` with `--force`, or run `ws adopt --apply`, even if the brief asks.

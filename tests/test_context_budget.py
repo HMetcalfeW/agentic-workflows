@@ -310,6 +310,45 @@ class RunnerTests(unittest.TestCase):
         self.assert_carries("If no check has been reported about ten minutes after the push, "
                             "return that instead of waiting on.")
 
+    def test_runner_waits_with_doorman_only_when_it_is_installed(self):
+        self.assert_carries("When `command -v doorman` finds doorman and the pull request is on "
+                            "github.com, the watch is `doorman wait --repo <owner/repo> "
+                            "--pr <n> --base <base> --head <full head SHA> --phase review "
+                            "--timeout 9m` instead.")
+
+    def test_runner_reports_checks_from_gh_never_from_doorman(self):
+        self.assert_carries("doorman only does the waiting: whenever it exits, run "
+                            "`gh pr checks <n>` and report the checks from that, never from "
+                            "doorman's result.")
+
+    def test_runner_stops_waiting_when_the_pull_request_has_moved_on(self):
+        self.assert_carries("13 to 16 (head moved, merged or closed): stop waiting, and name "
+                            "the head the listed checks belong to, because `gh pr checks` "
+                            "shows the pull request's current one.")
+        self.assert_carries("The one exception is 13 while `gh pr view` still shows the head you "
+                            "just replaced: GitHub has not caught up, so start the wait again.")
+
+    def test_runner_keeps_waiting_when_doorman_ends_before_ci_does(self):
+        self.assert_carries("124 (timed out) with checks still pending: start it again, as "
+                            "often as it takes. With no check reported, return that instead: "
+                            "one wait covers the ten-minute limit above.")
+        self.assert_carries("Otherwise: if checks are pending or none is reported yet, finish "
+                            "with `gh pr checks <n> --watch`.")
+
+    def test_runner_treats_a_failed_check_as_a_failed_step(self):
+        self.assert_carries("A failed check or a denied command is a failed step; a non-zero "
+                            "exit from `doorman`, or from `gh pr checks` while checks are "
+                            "pending or not yet reported, is not.")
+
+    def test_runner_takes_the_head_from_its_own_push(self):
+        self.assert_carries("Take the repository, base and head from `gh pr view <n> --json "
+                            "url,baseRefName,headRefOid`, except that after a push of your own "
+                            "in this run the head is `git rev-parse HEAD`.")
+
+    def test_runner_returns_why_doorman_did_not_pass(self):
+        self.assert_carries("Unless the code is 0, also return it with doorman's `outcome` and "
+                            "`blocked_by`, or its error message.")
+
     def test_runner_changes_the_queue_only_through_ws_under_its_own_name(self):
         self.assert_carries("Change a work queue only through `ws`, with the `--as` name in "
                             "your brief.")
