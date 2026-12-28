@@ -314,7 +314,7 @@ class RunnerTests(unittest.TestCase):
         self.assert_carries("When `command -v doorman` finds doorman and the pull request is on "
                             "github.com, the watch is `doorman wait --repo <owner/repo> "
                             "--pr <n> --base <base> --head <full head SHA> --phase review "
-                            "--timeout 5m` instead.")
+                            "--timeout 9m` instead.")
 
     def test_runner_reports_checks_from_gh_never_from_doorman(self):
         self.assert_carries("doorman only does the waiting: whenever it exits, run "
@@ -322,16 +322,22 @@ class RunnerTests(unittest.TestCase):
                             "doorman's result.")
 
     def test_runner_stops_waiting_when_the_pull_request_has_moved_on(self):
-        self.assert_carries("12 to 16 (conflict, head moved, merged or closed): stop waiting.")
+        self.assert_carries("13 to 16 (head moved, merged or closed): stop waiting.")
         self.assert_carries("The one exception is 13 while `gh pr view` still shows the head you "
-                            "just replaced")
+                            "just replaced: GitHub has not caught up, so start the wait again.")
 
     def test_runner_keeps_waiting_when_doorman_ends_before_ci_does(self):
-        self.assert_carries("124 (timed out) with checks pending or none reported: start it "
-                            "again, within the ten-minute limit above.")
+        self.assert_carries("124 (timed out) with checks still pending: start it again, as "
+                            "often as it takes. With no check reported, start it again only "
+                            "until the ten-minute limit above.")
         self.assert_carries("Otherwise: if checks are pending or none is reported yet, finish "
                             "with `gh pr checks <n> --watch`. An error from doorman itself is "
-                            "not a failed step.")
+                            "not a failed step; a denial of it is.")
+
+    def test_runner_takes_the_head_from_its_own_push(self):
+        self.assert_carries("Take the repository, base and head from `gh pr view <n> --json "
+                            "url,baseRefName,headRefOid`, except that right after your own "
+                            "push the head is `git rev-parse HEAD`.")
 
     def test_runner_returns_why_doorman_did_not_pass(self):
         self.assert_carries("Unless the code is 0, also return it with doorman's `outcome` and "
