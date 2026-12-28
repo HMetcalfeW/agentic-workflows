@@ -333,9 +333,12 @@ class RunnerTests(unittest.TestCase):
                             "often as it takes. With no check reported, return that instead: "
                             "one wait covers the ten-minute limit above.")
         self.assert_carries("Otherwise: if checks are pending or none is reported yet, finish "
-                            "with `gh pr checks <n> --watch`. A non-zero exit from `doorman` "
-                            "or `gh pr checks` is a result to read, not a failed step; a "
-                            "denied command is.")
+                            "with `gh pr checks <n> --watch`.")
+
+    def test_runner_treats_a_failed_check_as_a_failed_step(self):
+        self.assert_carries("A failed check or a denied command is a failed step; a non-zero "
+                            "exit from `doorman`, or from `gh pr checks` while checks are "
+                            "pending or not yet reported, is not.")
 
     def test_runner_takes_the_head_from_its_own_push(self):
         self.assert_carries("Take the repository, base and head from `gh pr view <n> --json "

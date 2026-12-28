@@ -20,7 +20,7 @@ When `command -v doorman` finds doorman and the pull request is on github.com, t
 
 - 13 to 16 (head moved, merged or closed): stop waiting, and name the head the listed checks belong to, because `gh pr checks` shows the pull request's current one. The one exception is 13 while `gh pr view` still shows the head you just replaced: GitHub has not caught up, so start the wait again.
 - 124 (timed out) with checks still pending: start it again, as often as it takes. With no check reported, return that instead: one wait covers the ten-minute limit above.
-- Otherwise: if checks are pending or none is reported yet, finish with `gh pr checks <n> --watch`. A non-zero exit from `doorman` or `gh pr checks` is a result to read, not a failed step; a denied command is.
+- Otherwise: if checks are pending or none is reported yet, finish with `gh pr checks <n> --watch`. A failed check or a denied command is a failed step; a non-zero exit from `doorman`, or from `gh pr checks` while checks are pending or not yet reported, is not.
 
 Unless the code is 0, also return it with doorman's `outcome` and `blocked_by`, or its error message.
 
