@@ -22,14 +22,20 @@ Allow: mostly read-only commands, and two read-tier hub tools.
 
 Ask:
 
-- `git commit`, and any push that is not denied
-- `git reset`, `clean`, `tag` and `branch -D`
-- `go test` with profile, trace or outputdir flags, and `go vet -fix`
+- `git reset`, `clean` and `tag`
+- `go test` with trace or outputdir flags, and `go vet -fix`
 
-`git checkout`, `restore`, `rebase`, `merge`, `branch -d`, `worktree remove` and `worktree prune` no
-longer ask. They are not in the allow list either, so in default mode they still prompt, and under
-auto mode the classifier decides. They are listed in `claude/retired-permissions.json`, so
-`./bootstrap.sh` removes them from the `ask` list of an existing `~/.claude/settings.json`.
+`git commit`, `push`, `checkout`, `restore`, `rebase`, `merge`, `branch -d`, `branch -D`,
+`worktree remove` and `worktree prune` no longer ask. They are not in the allow list either, so in
+default mode they still prompt, and under auto mode the classifier decides. An `ask` rule would
+prompt you even under auto mode. Force-push stays denied. `go test` with profile flags
+(`-coverprofile`, `-cpuprofile` and the like) no longer asks either, but the `go test` allow rule
+matches it, so it runs without a prompt. All of these are listed in
+`claude/retired-permissions.json`, so `./bootstrap.sh` removes them from the `ask` list of an
+existing `~/.claude/settings.json`. If your own `allow` list has a rule for one of these commands,
+removing the ask lets that rule take effect with no check. To keep being asked before a commit or
+push, add your own `ask` rule in another spelling, such as `Bash(git commit *)` or
+`Bash(git push *)`: bootstrap removes only the exact retired spellings.
 
 Deny:
 
@@ -199,8 +205,9 @@ These are patterns, so they miss whatever they do not spell out.
 Flags:
 
 - Combined short flags slip past the denies. `fd -HIx cmd` runs `cmd`, and `tree -ao file`
-  overwrites `file`, both with no prompt. `git push -vf` still asks. `tree -R` writes `00Tree.html`
-  only together with `-H`, which is denied.
+  overwrites `file`, both with no prompt. `git push -vf` is not denied either: default mode prompts,
+  and under auto mode the classifier decides. `tree -R` writes `00Tree.html` only together with
+  `-H`, which is denied.
 - Abbreviated long options get through: `--outp`.
 - Git global options before the subcommand dodge the denies: `git -C d diff --output=x`,
   `git -c ... push`. They do not match the allow rules either, so they prompt.
@@ -229,7 +236,9 @@ Over-blocking:
 Other:
 
 - `go test` and `make test` run arbitrary code from the repo. That is what they are for.
-- `git push origin :branch` and `--delete` ask. They are not denied.
+- `go test` profile flags write the file they name, anywhere you can write, with no prompt.
+- `git push origin :branch` and `--delete` are not denied and have no ask rule: default mode
+  prompts, and under auto mode the classifier decides.
 - `GOFLAGS=...` prefixes are not allowed, so they prompt. How Claude Code strips
   environment prefixes before it matches is unchecked.
 - Compound commands, pipes and redirection depend on how Claude Code splits a command before
@@ -263,6 +272,14 @@ flag, and `git branch --delete --force x` is a force delete, so the long form st
 `git branch -d -f x` is the same force delete and is not caught. There is no Codex rule for `checkout`,
 `restore`, `rebase`, `merge` or `git worktree remove`/`prune`, so they follow the default approval
 policy.
+
+The config block sets `approvals_reviewer = "auto_review"`, so what a prompt rule matches goes to
+Codex's reviewer agent, not to you. The trade-off: a model, not a person, now approves commits,
+pushes, tags, resets and PR commands (merges included) in Codex. `forbidden` rules still block, but
+the force-push one misses `git push origin main --force`, `git push origin main -f`,
+`git push origin +main`, `git push --force-with-lease=main origin main` and `git push --mirror`.
+The general push `prompt` rule matches them, so the reviewer, not you, decides those force-pushes.
+See [Automatic approval review](codex.md#automatic-approval-review).
 
 The hub rules above apply to Claude Code only. Codex agents carry no tool list, so a Codex session
 that registers the hub gets all four hub tools in every agent. Limit them in the user's

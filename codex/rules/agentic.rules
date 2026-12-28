@@ -31,7 +31,7 @@
 #   and only for sandboxed commands, so none of it applies to anything allowed here.
 # - `git branch` is allowed only for --show-current and --list, because a leading
 #   -v, -vv, -a or -r would also allow a later -D (`git branch -v -D x` deletes).
-# - The flag-based asks (go test -cpuprofile, -trace, -outputdir) are not expressible.
+# - The flag-based asks (go test -trace, -outputdir) are not expressible.
 # - Git options before the subcommand (git -C d push --force) match nothing here.
 #   That is the same gap the Claude policy has.
 

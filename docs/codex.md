@@ -56,14 +56,42 @@ then: put `network_proxy = true` under your `[features]` table and drop the bloc
 Bootstrap and `scripts/doctor.sh` keep warning about the file, because the block is not between the
 markers; there is no way to mark a hand merge as accepted. Lines Codex or you add between the
 markers (`codex features enable x` writes `features.x = true` there) are moved to just below the end
-marker on the next run, with a message, not dropped; a changed `features.network_proxy` inside the
-block is refused. The block also
+marker on the next run, with a message. Keys the block ships and any other `permissions.agentic.*`
+line there are not moved: bootstrap puts the shipped lines back and backs up the old file, except
+that a changed `features.network_proxy` or `approvals_reviewer` inside the block is refused and the
+file is left unchanged. The block also
 lets Codex read `CLAUDE.md` as a fallback project doc and raises `project_doc_max_bytes` to 65536.
 Bootstrap leaves `config.toml` alone, and warns, if the file does not parse, if you already set
-`default_permissions`, `project_doc_fallback_filenames`, `project_doc_max_bytes`, `sandbox_mode`,
-`features.network_proxy` or `permissions.agentic`, or if the markers are unpaired. It needs a Python with `tomllib` (3.11 or
-later) to edit the file. Anything it replaces is backed up under
-`~/.claude/agentic-backups/<timestamp>/home/`.
+`default_permissions`, `approvals_reviewer`, `project_doc_fallback_filenames`,
+`project_doc_max_bytes`, `sandbox_mode`, `features.network_proxy` or `permissions.agentic` outside
+the block, or if the markers are unpaired. It needs a Python with `tomllib` (3.11 or later) to edit
+the file. Anything it replaces is backed up under `~/.claude/agentic-backups/<timestamp>/home/`.
+
+### Automatic approval review
+
+The block also sets `approvals_reviewer = "auto_review"`. With `on-request` approvals, Codex then
+sends an approval request to a reviewer agent instead of to you. That includes the commands a
+`prompt` rule in `agentic.rules` matches and requests to run outside the sandbox. The rules and the
+sandbox profile are unchanged, and `forbidden` rules still block. **Accepted trade-off:** a model,
+not a person, now approves commits, pushes and PR commands (`gh pr merge` included) in Codex, as
+well as `git reset`, `clean`, `tag` and `branch -D`. It also decides the force-pushes that the
+`forbidden` rule misses, such as `git push origin main --force` (see [Limits](#limits)).
+
+To approve requests yourself again:
+
+- For one session, run `codex -c 'approvals_reviewer="user"'`.
+- For good, delete the `approvals_reviewer` line from the block and set `approvals_reviewer = "user"`
+  outside the markers, above the first `[table]` header. Bootstrap then skips the whole config step,
+  names the key and leaves the file unchanged, so your setting stays. Later changes to the block are
+  yours to merge by hand, and `scripts/doctor.sh` warns that the block is outdated.
+
+Do not change the value inside the block instead. Codex reads it, but `./bootstrap.sh` then skips
+the config step, names `approvals_reviewer` and leaves the file unchanged until you put
+`auto_review` back or move your line outside the markers as above. Setting the key outside while the
+block still has its own line defines it twice, which is a TOML error, and bootstrap reports that the
+file does not parse.
+An install that already sets `approvals_reviewer` outside the markers does not get the new block
+until you remove that line and rerun.
 
 ## Local test sessions
 
@@ -82,17 +110,20 @@ The launcher starts a fresh Codex CLI with `--no-daemon`, the standard `workspac
 and `on-request` approvals. The startup warning lists the protections specific to the `agentic`
 profile that this session loses, including workspace `.env` exclusions, credential-directory
 rules and the network domain list. Keep secrets out of the test worktree and the launcher's
-environment. The same Codex rules, hooks and project instructions still apply. Use a Codex version
-that supports `--no-daemon`. Organization policy and any sandbox imposed by the parent process can
-still limit the session.
+environment. The same Codex rules, hooks and project instructions still apply, and so does
+`approvals_reviewer` from `config.toml`: with the shipped block, the reviewer agent, not you,
+decides the requests in this session, including those for host access. The launcher takes no `-c`
+override, so to decide them yourself, [change the config](#automatic-approval-review). Use a Codex
+version that supports `--no-daemon`. Organization policy and any sandbox imposed by the parent
+process can still limit the session.
 
 Request the tests you want in the session. Its initial prompt asks Codex to request one-time
 approval for `~/.local/bin/codex-test-session --check` first. The probe uses Python 3 to check a
 temporary Unix socket, an IPv4 socket bound to `127.0.0.1`, and `ps` and `pgrep` visibility for its
 own processes. It prints only capability status and cleans up the temporary socket and child
-process. Stop if approval is declined or any capability fails. Review any separate request for
-host access to run the specific gate. The prompt instructs Codex to set `umask 022` in the test
-child and publish gate status updates only at your request.
+process. Stop if approval is declined or any capability fails. Running a specific gate with host
+access is a separate request. The prompt instructs Codex to set `umask 022` in the test child and
+publish gate status updates only at your request.
 
 To return to the default profile, exit the test session and run `codex` as usual. For local
 rollback, remove `~/.local/bin/codex-test-session`. A later bootstrap with Codex enabled
@@ -166,8 +197,9 @@ inactive.
 
 The hook returns `allow` with the rewritten command. That is safe because for a PreToolUse hook,
 `allow` only authorizes the rewrite. Codex works out the approval requirement afterwards from the
-rewritten command, so `prompt` rules in `agentic.rules` still ask you. This was checked against Codex
-source at tag `rust-v0.174.0`. Recheck it when you upgrade Codex.
+rewritten command, so `prompt` rules in `agentic.rules` still apply to it, and go to the
+[automatic reviewer](#automatic-approval-review). This was checked against Codex source at tag
+`rust-v0.174.0`. Recheck it when you upgrade Codex.
 
 ### Git hooks (opt-in)
 
@@ -248,9 +280,12 @@ The Codex policy is weaker than the Claude one in several places, and it is not 
 control. Read these before relying on it.
 
 - Rules match leading tokens only. `prefix_rule` cannot match a flag in any position, so `fd -x` is
-  denied but `fd -e go -x cmd` is not. `git push origin main --force` is not matched either. A flag
-  with a value attached (`--output=x`, `-ldflags=x`, `--force-with-lease=ref`) and `+refspec`
-  pushes are not matched.
+  denied but `fd -e go -x cmd` is not. A flag with a value attached (`--output=x`, `-ldflags=x`) is
+  not matched either.
+- The force-push `forbidden` rule misses `git push origin main --force`, `git push origin main -f`,
+  `git push origin +main`, `git push --force-with-lease=main origin main` and `git push --mirror`.
+  The general push `prompt` rule matches them, so the
+  [automatic reviewer](#automatic-approval-review), not you, decides those force-pushes.
 - Path restrictions exist only in the sandbox profile, and apply only to commands that run
   sandboxed. The profile denies workspace `.env` files and makes `~/.ssh`, `~/.aws`, `~/.gnupg` and
   `~/.config/gh` read-only. Claude denies even reading those four, and Codex does not. The Claude
@@ -272,7 +307,7 @@ control. Read these before relying on it.
   still slips through the allow rules is listed in the rules header: `git add` with `-p` or a
   pathspec file after its first argument, and `tree --fromfile` (no rule either way).
 - There is no exact-command form, so `git status` also allows `git status --porcelain`, and the
-  flag-based asks for `go test` profile and trace flags are not expressible.
+  flag-based asks for `go test` trace and outputdir flags are not expressible.
 - Read-only agents are instruction-only. A custom agent inherits the parent session's sandbox, so
   `scout`, `checker`, `verifier`, `reviewer` and `runner` can write if they ignore their
   instructions. The playbook tells the orchestrator to run `git status --short` after a `scout`,
