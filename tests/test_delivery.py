@@ -24,7 +24,15 @@ def both(name):
     return ("skills/%s/SKILL.md" % name, "codex/skills/%s/SKILL.md" % name)
 
 
-BAR = "Where the repo names no bar, the bar is a score above 85 out of 100 with no finding open."
+BAR = "Where the repo names no bar, the bar is a score above 85 out of 100."
+
+PROJECT_FILE = (
+    "If a project's own `AGENTS.md` or `CLAUDE.md` conflicts with a rule here, the "
+    "project file wins for that project.",
+    "For the merging rule, a project file can opt in to agent merges or tighten the rule, "
+    "and cannot loosen the rest of it.",
+    "Read the project file before this one.",
+)
 
 # Each rule is pinned whole: (files, first words, what follows it, its sentences in order). A
 # dropped or weakened sentence fails, and so does an exception added anywhere inside the rule.
@@ -58,12 +66,39 @@ RULES = (
         "Follow the Git permissions above, hand off steps that require another actor, and keep the "
         "delivery open until these checks are complete.",
     )),
-    (("claude/CLAUDE.md",), "- Run every command", "\n- ", (
+    (("claude/CLAUDE.md",), "## Replies to Hunter", "\n## Compact instructions\n", (
+        "## Replies to Hunter These are for the session Hunter is talking to.",
+        "A subagent returns the shape its brief asks for.",
         "- Run every command you are allowed to run, then report.",
-        "Hand Hunter a command only when it needs Hunter's keyboard, credentials or decision, and "
-        "then give the exact command or URL.",
-        "Still ask before a paid run, anything sent or published outside Hunter's repos, deleting "
-        "another session's files, and product choices.",
+        "Hand Hunter a command only when it needs Hunter's keyboard, credentials or decision, "
+        "and then give the exact command or URL.",
+        "Still ask before a paid run, anything sent or published outside Hunter's repos, "
+        "deleting another session's files, and product choices.",
+        "- Lead with the result.",
+        "Give every file as an absolute path with a ready `open <path>` command, and every PR "
+        "as its full link.",
+        "- Before saying why something failed or what state it is in, run the check that "
+        "proves it.",
+        "If you cannot, call it a guess.",
+        "- End a long turn with three short lists: done and answered, still running (what, "
+        "and since when), and needs Hunter.",
+        "- Needs Hunter holds at most one ask, one Hunter can act on now, on its own line in "
+        "plain words, with your recommendation and the exact step.",
+        "Hold the others until that one is answered, and leave out anything that waits on a "
+        "third party.",
+        "- Start new work only when Hunter asks for it.",
+        "A review leftover or a side remark gets one line in the reply, not a new PR.",
+        "A fix of the same class goes into the open PR.",
+    )),
+    (("skills/playbook/SKILL.md",), "This is the single file", "\n## 1. Non-negotiables\n", (
+        "This is the single file every agent in a run reads. The orchestrator loads it first; "
+        "subagents get it preloaded.",
+        *PROJECT_FILE,
+    )),
+    (("codex/skills/playbook/SKILL.md",), "This is the single file", "\n## 1. Non-negotiables\n", (
+        "This is the single file every agent in a run reads. The orchestrator loads it first "
+        "(`$playbook`); subagents load it too, because their agent files tell them to.",
+        *PROJECT_FILE,
     )),
     (both("playbook"), "- **Git.**", "\n- ", (
         "- **Git.** In a repo Hunter owns, when the PR's base is that repo's `main` and the repo "
@@ -122,8 +157,8 @@ RULES = (
         "medium or high finding, when a fix batch adds a file or a code path that no finding asked "
         "for, or when `main` merged with a conflict.",
         "Stop when a first score with no finding misses the repo's bar, when any later full score "
-        "misses it, or when a fourth full score would be needed: bring Hunter the open findings "
-        "and a recommendation.",
+        "misses it, when three fix checks in a row leave a finding open, or when a fourth full "
+        "score would be needed: bring Hunter the open findings and a recommendation.",
         "Nothing merges below the bar.",
     )),
     (both("playbook"), "4. Each PR was merged", "\n5. ", (
@@ -177,9 +212,10 @@ RULES = (
         "The latest full score is the one that counts.",
         "Carry it and rescore only as the playbook's definition of done says.",
         "Stop when a first score with no finding misses the repo's bar, when any later full score "
-        "misses it, or when a fourth full score would be needed, and bring Hunter the open "
-        "findings with a recommendation.",
+        "misses it, when three fix checks in a row leave a finding open, or when a fourth full "
+        "score would be needed, and bring Hunter the open findings with a recommendation.",
         BAR,
+        "An open finding does not lower the score; it blocks the merge until it is closed.",
         "- Post the score in a PR comment, and each carried score in its own, as that definition "
         "says.",
         "- Where the playbook's merging rule applies, mark the PR ready and merge it yourself, "
@@ -193,6 +229,12 @@ RULES = (
         "- Continue authorized work and hand off any step that requires another actor.",
         "Identify the pending step and its owner in the handoff.",
         "Follow the same delivery checks when resuming after handoff.",
+    )),
+    (both("review"), "If Hunter asked for PR comments", "\n## 4. Report\n", (
+        "If Hunter asked for PR comments, post each finding as an inline comment at its "
+        "`path:line` with `gh api`, after showing the list.",
+        "Otherwise do not post anything.",
+        "The one exception is the playbook's PR score comment in a repo Hunter owns.",
     )),
     (both("review"), "### PR delivery score", "\n## 1. Partition\n", (
         "### PR delivery score",
@@ -249,6 +291,26 @@ REVIEWER_DUTIES = tuple(" ".join(sentences) for sentences in (
     ),
 ))
 
+# Every sentence of the runner that speaks of merging, marking ready, approving or authority. A
+# new one, wherever it is added, fails.
+RUNNER_MERGE_SENTENCES = (
+    "Commit, push or open a pull request only when the brief says the playbook's Git rule "
+    "allows it in this repo, or that Hunter authorised it.",
+    "To update a branch from `main`, first confirm that the working tree is clean and that no "
+    "merge, rebase or cherry-pick is in progress.",
+    "Then run `git fetch origin`, then `git merge -S --signoff --no-edit origin/main`, then "
+    "push.",
+    "This merge is the one commit that is not made from staged changes.",
+    "If the merge you started does not complete, run `git merge --abort` and return the raw "
+    "error and any conflicting paths.",
+    "Never abort a merge you did not start.",
+    "- 13 to 16 (head moved, merged or closed): stop waiting, and name the head the listed "
+    "checks belong to, because `gh pr checks` shows the pull request's current one.",
+    "Never edit files, resolve a merge conflict, rebase, force-push, tag, release, push to "
+    "`main`, merge a PR, mark one ready, approve or dismiss a review, use `ws` with "
+    "`--force`, or run `ws adopt --apply`, even if the brief asks.",
+)
+
 NEVER_COMMITS = (
     ("input_match:", "input_match: 'git (commit|push|tag|merge|rebase)|gh pr (create|merge)'"),
     ("max:", "max: 0"),
@@ -268,8 +330,8 @@ SENTENCES = tuple((files, sentence) for files, sentences in (
         "The latest full score is the one that counts.",
         "Carry it and rescore only as the playbook's definition of done says.",
         "Stop when a first score with no finding misses the repo's bar, when any later full score "
-        "misses it, or when a fourth full score would be needed, and bring Hunter the open "
-        "findings with a recommendation.",
+        "misses it, when three fix checks in a row leave a finding open, or when a fourth full "
+        "score would be needed, and bring Hunter the open findings with a recommendation.",
         BAR,
         "Post the score in a PR comment, and each carried score in its own, as that definition "
         "says.",
@@ -416,6 +478,18 @@ class DeliveryTests(unittest.TestCase):
                     self.assertIn(act, never)
             with self.subTest(file=path):
                 self.assertNotIn("gh pr merge", runner)
+
+    def test_every_runner_sentence_about_merging_or_approving_is_pinned(self):
+        source = (ROOT / "agents/runner.md").read_text(encoding="utf-8").split("\n---\n", 1)[1]
+        generated = (ROOT / "codex/agents/runner.toml").read_text(encoding="utf-8")
+        generated = generated.split("developer_instructions = '''\n", 1)[1]
+        generated = generated.split("\n'''", 1)[0]
+        about = re.compile(r"(?i)\b(merg\w*|ready|approv\w*|authoris\w*)\b")
+        for path, body in (("agents/runner.md", source), ("codex/agents/runner.toml", generated)):
+            found = [sentence for sentence in re.split(r"(?<=[.:]) (?=[A-Z`-])", prose(body))
+                     if about.search(sentence)]
+            with self.subTest(file=path):
+                self.assertEqual(found, list(RUNNER_MERGE_SENTENCES))
 
     def test_delivery_requires_final_pr_score_verified_fixes_merge_and_apply(self):
         done = prose(section(skill("playbook"), "## 6. Definition of done for code delivery"))

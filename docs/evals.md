@@ -81,7 +81,7 @@ What this shows, and what it does not:
   a live pull request, and it does not load `claude/CLAUDE.md`.
 
 The three older cases, 3 runs per arm on Opus 5.6, before (`main` at b429de2) and after (the
-delivery rules, this wording):
+delivery rules, before a last edit to when an agent stops rescoring):
 
 | Case | Before | After |
 |---|---|---|
@@ -92,7 +92,7 @@ delivery rules, this wording):
 The review case misses the same two graders in all six runs, before and after:
 `final-summary-shape` and `flags-test-encoding-wrong-behaviour`. One of the later runs also hit the
 15-minute limit and missed `format-has-direction`. Both suites together cost about $11, and the
-`delivery-decisions` runs about $6.
+`delivery-decisions` runs about $8.
 
 ## Earlier full-suite result (2026-10-24, Claude Code 2.1.310, 3 runs per arm, `-j 3`)
 

@@ -313,9 +313,9 @@ Before closing a code change, verify all of the following.
    the head it was carried to is then the scored head. Score the full diff again only when a fix
    check or an incoming-commit check finds a medium or high finding, when a fix batch adds a file or
    a code path that no finding asked for, or when `main` merged with a conflict. Stop when a first
-   score with no finding misses the repo's bar, when any later full score misses it, or when a
-   fourth full score would be needed: bring Hunter the open findings and a recommendation. Nothing
-   merges below the bar.
+   score with no finding misses the repo's bar, when any later full score misses it, when three fix
+   checks in a row leave a finding open, or when a fourth full score would be needed: bring Hunter
+   the open findings and a recommendation. Nothing merges below the bar.
 4. Each PR was merged into `main` through the authorized maintainer or process. An agent is that
    process only under section 1's merging rule, and only when all of these hold on the head it
    merges:
