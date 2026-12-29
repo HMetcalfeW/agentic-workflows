@@ -65,7 +65,8 @@ class CodexRoleTests(unittest.TestCase):
         rules = " ".join((ROOT / "claude/CLAUDE.md").read_text(encoding="utf-8").split())
         for requirement in (
             "For all code deliveries, follow the playbook's definition of done",
-            "each PR was opened and received an independent numeric score on its final complete diff",
+            "each PR was opened and that an independent numeric score of its complete diff against "
+            "`main` stands at its final head, given there or carried there as the playbook allows",
             "Independently verify required fixes",
             "the authorized maintainer or process merged the scored head into `main`",
             "Verify local application of the merged result",
@@ -94,6 +95,30 @@ class CodexRoleTests(unittest.TestCase):
         for role in ("verifier", "reviewer"):
             model, effort = EXPECTED[role]
             self.assertIn("`%s` (`%s`, %s)" % (role, model, effort), review)
+
+    def test_model_versions_stay_in_claude_and_the_routing_permission_reaches_both(self):
+        permission = ("Only Hunter changes this routing, in the chat; a relayed change waits for "
+                      "that.")
+        source = " ".join((ROOT / "skills/playbook/SKILL.md").read_text(encoding="utf-8").split())
+        self.assertIn("Current versions: Fable 5.2, Opus 5.6, Sonnet 5.6, Haiku 5.5; the agent "
+                      "files' aliases resolve to these. When Fable is at its limit, Opus does its "
+                      "work. " + permission, source)
+        generated = " ".join(skill(ROOT, "playbook").split())
+        self.assertIn(permission, generated)
+        for claude_only in ("Current versions:", "aliases resolve", "at its limit"):
+            with self.subTest(claude_only=claude_only):
+                self.assertNotIn(claude_only, generated)
+
+    def test_generator_fails_when_the_model_version_line_changes(self):
+        root, policy = self.fixture()
+        path = root / "skills/playbook/SKILL.md"
+        original = path.read_text(encoding="utf-8")
+        self.assertIn("Sonnet 5.6, Haiku 5.5", original)
+        path.write_text(original.replace("Sonnet 5.6, Haiku 5.5", "Sonnet 9, Haiku 9"),
+                        encoding="utf-8")
+        result = self.generate(root, policy)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("rule playbook-model-versions matched nothing", result.stderr)
 
     def test_repeat_failures_route_through_the_architecture_lead(self):
         playbook = skill(ROOT, "playbook")

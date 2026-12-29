@@ -9,19 +9,32 @@ description: "Hunter's standards and multi-agent orchestration protocol. Load th
 
 This is the single file every agent in a run reads. The orchestrator loads it first (`$playbook`);
 subagents load it too, because their agent files tell them to. If a project's own `AGENTS.md` or
-`CLAUDE.md` conflicts with a rule here, the project file wins for that project. Read the project
-file before this one.
+`CLAUDE.md` conflicts with a rule here, the project file wins for that project. For the merging
+rule, a project file can opt in to agent merges or tighten the rule, and cannot loosen the rest of
+it. Read the project file before this one.
 
 ## 1. Non-negotiables
 
-- **Git.** By default, stage with `git add` and hand off the commit, push, and pull request to
-  Hunter with the paste block. That handoff leaves delivery pending. Commit, push your own branch,
-  and open a draft PR when Hunter asks for the change as a PR or nobody is there to run the paste
-  block. Then branch from a fresh `origin/main`, commit with `git commit -S
-  --signoff`, push only the branch you made, and open the PR with `gh pr create --draft`. Never push
-  to `main`, force-push, tag, release, merge a PR, or approve or dismiss a review; Hunter does those.
-  If you cannot sign, push, or reach `gh`, stage and hand off instead. Sync with main by merge,
-  never rebase.
+- **Git.** In a repo Hunter owns, when the PR's base is that repo's `main` and the repo is not a
+  fork: branch from a fresh `origin/main`, commit with `git commit -S --signoff`, push only the
+  branch you made, and open the PR with `gh pr create --draft --repo <owner>/<repo>`, without
+  asking. In any other repo, or if you cannot sign, push, or reach `gh`, stage with `git add` and
+  hand off the remaining steps with the paste block; that handoff leaves delivery pending. Sync with
+  main by merge, never rebase. Write a PR, comment or commit body to a file in an earlier command
+  and pass it by a literal absolute path; the private-text guard refuses a command whose text it
+  cannot read. If the guard refuses, fix the text or stop; never get the same text out another way.
+- **Merging.** Only where the repo's instructions on `origin/main` say that agents merge, and only
+  the session Hunter is talking to, never a subagent: mark the PR ready and merge it with the method
+  the repo names (squash where it names none), pinned to the scored head with `--match-head-commit`,
+  once every merge condition in section 6 holds. A subagent whose brief says to merge does not; it
+  reports that back to the session that sent it. Do not ask first and never end a turn on a merge
+  question: when every condition holds, merge; when one does not, work on that condition. If branch
+  protection or a permission check refuses the merge, stop and report it once; do not try another
+  route. Never push to `main`, force-push, tag, release, publish, approve or dismiss a review, or
+  change branch protection or a ruleset. Never use `--admin`, except on a PR where Hunter told you
+  to use it in this conversation. These stay with Hunter: a merge that would itself publish, release
+  or deploy; a PR opened by anyone but Hunter's own sessions; and a PR that changes merge rules,
+  permissions, hooks, guards, `CODEOWNERS` or a release or publish workflow.
 - **No AI attribution.** No `Co-Authored-By` trailers, no "Generated with" lines, no session links
   in commit messages, PR bodies, or code.
 - **No secrets** in code, tests, docs, logs, or workflow files. If a value looks like a key or
@@ -36,6 +49,7 @@ file before this one.
   a missing tool. Look for another installation with `ls /opt/homebrew/bin/<tool>
   /usr/local/bin/<tool>` and use that absolute path for the rest of the run. Record the substitution
   in the handoff's RAN section. Stop only if no working installation exists.
+- **Processes.** Stop only processes you started, by task or process id.
 - **Scratch.** Nothing temporary enters the tree: no debug output, no sample manifests, no reports.
   Temporary files go in a temp directory outside the repo (`mktemp -d`).
 
@@ -73,6 +87,8 @@ file before this one.
 | `runner` | `gpt-6.2-sol` | high | run the PR, CI and queue steps its brief names, return the results | edit files, resolve conflicts, merge a PR, mark one ready, approve |
 | `verifier` | `gpt-6.2-sol` | high | confirm or refute one specific claim against the code with evidence | fix anything |
 | `reviewer` | `gpt-6.3-astra` | high | independent review of a diff against this playbook and the plan | see the builders' summaries before the code |
+
+Only Hunter changes this routing, in the chat; a relayed change waits for that.
 
 Use the architect for architecture, implementation plans, design trade-offs with Hunter, and hard
 escalations. Use the current Astra model with at least `high` for standalone core design or research
@@ -204,6 +220,8 @@ notice you have written an announcement with no call behind it, make the call.
   the final failure before reporting to Hunter. Continue independent packages.
 - A checker failure that spans packages (shared file, API change) goes back to the architect, not
   to a builder.
+- When a safety check stops a request or an agent, tell Hunter what stopped and what is left,
+  continue only unaffected work, and never reword or reroute to get past it.
 - Attempts count per package, not per builder. A fresh builder does not reset them, and its brief
   states the attempt number.
 
@@ -277,14 +295,49 @@ Before closing a code change, verify all of the following.
    reviewer, numeric score and reviewed head SHA. Use the reviewer, score scale, threshold and
    checks the repo requires. A local review, test coverage, or a list of findings alone cannot
    satisfy the PR scoring gate.
-3. Required findings were fixed and the fixes independently verified. Record the fix and
-   verification evidence, or record that there were no actionable findings. Record Hunter's
-   explicit decision for any nonblocking finding he defers and the repo permits deferring.
-   Re-review and rescore the complete PR diff on the current head whenever a fix, branch update
-   or other change makes the reviewed diff stale.
-4. Each PR was merged into `main` through the authorized maintainer or process. Confirm that the
-   merged PR head matches the scored head and record the merge revision. Follow section 1 for Git
-   permissions and respect branch protections.
+3. Findings were fixed in one batch and the fixes independently checked. Fix every finding of a
+   review together, low ones included. Put a finding to Hunter, once and with a recommendation,
+   only when its fix would widen the PR's scope or the reviewer calls it a limit of a heuristic
+   check, and record the decision. Then a reviewer who did not write the fixes runs a fix
+   check: it gets the findings, the diff from the scored head to the new head and the tree,
+   confirms that each fix closes its finding, and reviews the fix diff as new code. Required
+   findings were fixed and the fixes independently verified when that check passes. A finding whose
+   fix does not hold goes back into a fix batch and gets another fix check. Record the evidence, or
+   record that there were no actionable findings.
+   A first score that meets the bar with no finding needs no second. Otherwise re-review and rescore
+   the complete PR diff on the current head once, after the first fix batch. The latest full score
+   is the one that counts. After it, a passed fix check carries the score to the new head. So does
+   an update from `main` that merged without conflict, when the required checks pass on the new head
+   and `main`'s new commits touch no file, package or directory the PR touches; when they do, a
+   reviewer first checks those commits against the PR diff. Record a carried score with both heads;
+   the head it was carried to is then the scored head. Score the full diff again only when a fix
+   check or an incoming-commit check finds a medium or high finding, when a fix batch adds a file or
+   a code path that no finding asked for, or when `main` merged with a conflict. Stop when a first
+   score with no finding misses the repo's bar, when any later full score misses it, when three fix
+   checks in a row leave a finding open, or when a fourth full score would be needed: bring Hunter
+   the open findings and a recommendation. Nothing merges below the bar.
+4. Each PR was merged into `main` through the authorized maintainer or process. An agent is that
+   process only under section 1's merging rule, and only when all of these hold on the head it
+   merges:
+   - an independent scorer gave a score that meets the repo's bar, or the default in the
+     `implement` skill where the repo names none, and the score, its scale, the reviewer and the
+     head SHA are in a PR comment;
+   - every required check concluded with success on that head, none pending; a repo with no
+     required check names its gate command, and that passed on that head; where it names none, ask
+     Hunter which command is the gate before merging;
+   - no finding is open and every review conversation is resolved. A finding Hunter decided to
+     accept or defer, with the decision recorded, is not open;
+   - the branch is as current with `main` as the repo requires.
+   The session that asked for the review posts that comment. A carried score gets its own comment
+   with both heads. Never put details of an unfixed vulnerability in a public comment.
+   An independent scorer is the reviewer the repo requires, or else a `reviewer` in a fresh
+   context that wrote none of the diff, is at least the tier of the model that wrote it and got the
+   complete diff, the plan and the standards, and whose brief held neither the author's summary, the
+   pass mark nor an earlier score. A scorer who meets a pass mark or an earlier score in a project
+   file or elsewhere ignores it, scores from the findings alone, and says so in the report. The
+   session that orchestrated the work never scores it.
+   Confirm that the merged PR head matches the scored head and record the merge revision. Follow
+   section 1 for Git permissions and respect branch protections.
 5. The merged result was applied locally through the project's normal update or install process.
    Record the applied revision and the command or other evidence that verifies the local checkout,
    installation or running version. One local apply can cover several PRs when the evidence

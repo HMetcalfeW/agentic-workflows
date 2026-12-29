@@ -128,12 +128,13 @@ See [codex.md](codex.md) for what each piece does.
 
 ## Plugins and attribution
 
-`claude/settings.json` enables plugins from Anthropic's official marketplace. They install on the
-first interactive `claude` start on a new machine: `feature-dev`, `code-review`,
-`pr-review-toolkit`, `code-simplifier`, `security-guidance`, `hookify`, `claude-md-management`, and
-the `gopls`, `typescript` and `pyright` language servers. Their commands are namespaced, so they sit
-beside `/implement` and `/review`. `commit-commands` is left out on purpose: commits are yours,
-signed.
+`claude/settings.json` enables three plugins from Anthropic's official marketplace:
+`security-guidance` and the `gopls` and `pyright` language servers. They install on the first
+interactive `claude` start on a new machine. It sets `feature-dev`, `code-review`,
+`pr-review-toolkit`, `code-simplifier`, `hookify`, `claude-md-management` and `typescript-lsp` to
+`false`. Your own setting wins in the merge, so a machine that already has one of them on keeps it
+on until you set it to `false` there. `commit-commands` is left out on purpose: commits are signed
+and follow the playbook's Git rule.
 
 The repo ships with commit and PR attribution off (`attribution.commit` and `attribution.pr` are
 empty), and `claude/CLAUDE.md` tells agents never to add `Co-Authored-By` lines.

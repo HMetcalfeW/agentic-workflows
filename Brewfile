@@ -23,10 +23,14 @@ brew "uv"          # fast python envs and tools
 brew "go"
 brew "node"        # pin versions with mise
 
-# language servers (used by the gopls/typescript/pyright Claude plugins)
+# language servers (gopls and pyright back their Claude plugins; the typescript plugin is off)
 brew "gopls"
 brew "typescript-language-server"
 brew "pyright"
+
+# GNU timeout (coreutils) and pdftotext (poppler): neither ships with macOS
+brew "coreutils"
+brew "poppler"
 
 # gates agents run
 brew "pre-commit"

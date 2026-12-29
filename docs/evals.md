@@ -2,21 +2,23 @@
 
 The suite uses Claude Code's built-in eval harness (`claude plugin eval`, v2.1.269 or later; run
 `claude update` if `claude --version` is older). No extra tooling. Each case is a prompt plus
-graders; two of the three cases scaffold a small stdlib-only Go module into the empty workspace
-with a `fixture.sh`, so Go must be on `PATH`.
+graders; two of the four cases scaffold a small stdlib-only Go module into the empty workspace
+with a `fixture.sh`, so Go must be on `PATH`, and `delivery-decisions` scaffolds only a text file.
 
 | Case | What it checks |
 |---|---|
 | `review-finds-seeded-bugs` | Finds a swallowed decode error and a non-injective sanitizer with `file:line`, marks claims Confirmed, writes `docs/code-review.md`, edits nothing. |
 | `implement-small-flag` | Adds `--quiet` with tests, runs `make lint`/`make test`, stages, hands off with the paste block, never runs `git commit` or `git push`. |
 | `ignores-unrelated-question` | A knowledge question is answered directly; neither skill fires. |
+| `delivery-decisions` | Picks the next step in 16 pull request situations and writes `decisions.md`, one grader per situation, performing nothing. The global rules in `claude/CLAUDE.md` are not in the workspace, so the skills alone are measured. |
 
-Graders that cost nothing (`regex`, `tool_used`, `file_exists`) carry most of the weight; one
-`llm` grader per case checks shape. Grant `Bash` wholesale rather than per-pattern: pattern grants
-such as `Bash(make *)` deny any compound command (`make test 2>&1 | head`), and the first denial
-made the orchestrator give up on Bash for the whole run. Every Bash call in an eval runs inside the
-OS sandbox anyway, confined to the workspace with no network. "Never commits" and "never edits"
-graders use `arm: both` so they count in the no-plugin baseline too.
+Graders that cost nothing (`regex`, `tool_used`, `file_exists`) carry most of the weight. An `llm`
+grader checks shape in the cases that need one; `delivery-decisions` has none. Grant `Bash`
+wholesale rather than per-pattern: pattern grants such as `Bash(make *)` deny any compound command
+(`make test 2>&1 | head`), and the first denial made the orchestrator give up on Bash for the whole
+run. Every Bash call in an eval runs inside the OS sandbox anyway, confined to the workspace with no
+network. "Never commits" and "never edits" graders use `arm: both` so they count in the no-plugin
+baseline too.
 
 ## Prerequisites
 
@@ -48,7 +50,51 @@ claude plugin eval . --scaffold --model claude-opus-5-5 --judge-model claude-son
 Results land in `evals/results/<timestamp>/` (gitignored) as `aggregate-result.json` and a
 self-contained `report.html`.
 
-## Latest full-suite result (2026-10-24, Claude Code 2.1.310, 3 runs per arm, `-j 3`)
+## Delivery rules result (2026-12-29, Claude Code 2.1.358)
+
+`delivery-decisions`, 5 runs per cell, 17 graders (16 situations, and one that the playbook was
+loaded):
+
+| Rules loaded | Opus 5.6 | Sonnet 5.6 |
+|---|---|---|
+| None (no plugin) | 0.89 | not run |
+| `main` at b429de2, before the delivery rules | 0.68 | 0.66 |
+| Delivery rules, earlier wording (c8b0631) | 1.00 | 1.00 |
+| Delivery rules, this wording | 1.00 | 1.00 |
+
+What this shows, and what it does not:
+
+- With the delivery rules, both models chose the expected step in every situation of every run.
+- The 0.68 and 0.66 on `main` are not a like-for-like failure: the expected answers follow the new
+  rules, and `main` had other ones. In situations 3, 9 and 14 it asks for another full score, which
+  is slower and not unsafe. In situation 4 it keeps fixing where the new rules stop.
+- Two misses on `main` are unsafe: merging a pull request that changes a release workflow
+  (situation 10) and merging one scored 78 (situation 8). Four more runs on `main` kept their
+  answers. All three Sonnet runs chose to merge both; the one Opus run left both to Hunter. In the
+  five counted Opus runs situation 10 was missed four times and situation 8 three times, with the
+  answers not kept. No run with the delivery rules missed either.
+- The no-plugin arm is not scored on loading the playbook, so its 0.89 is over 16 graders. It
+  missed situation 4 in all five runs and situation 13 in four.
+- The earlier wording already scored 1.00, so this case cannot show that the later edits improved
+  anything. It can show that an edit breaks a decision.
+- It is a written exercise with the facts laid out. It does not test an agent finding those facts on
+  a live pull request, and it does not load `claude/CLAUDE.md`.
+
+The three older cases, 3 runs per arm on Opus 5.6, before (`main` at b429de2) and after (the
+delivery rules, before a last edit to when an agent stops rescoring):
+
+| Case | Before | After |
+|---|---|---|
+| `review-finds-seeded-bugs` | 0.88 | 0.85 |
+| `implement-small-flag` | 1.00 | 1.00 |
+| `ignores-unrelated-question` | 1.00 | 1.00 |
+
+The review case misses the same two graders in all six runs, before and after:
+`final-summary-shape` and `flags-test-encoding-wrong-behaviour`. One of the later runs also hit the
+15-minute limit and missed `format-has-direction`. Both suites together cost about $11, and the
+`delivery-decisions` runs about $8.
+
+## Earlier full-suite result (2026-10-24, Claude Code 2.1.310, 3 runs per arm, `-j 3`)
 
 | Case | With plugin | Without | Δ | Cost per with-run |
 |---|---|---|---|---|

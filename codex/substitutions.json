@@ -34,6 +34,14 @@
       "parts": ["body"]
     },
     {
+      "id": "playbook-model-versions",
+      "why": "The version line names Claude models; Codex resolves its own from the live catalog. The routing permission applies to both.",
+      "type": "literal",
+      "in": ["skill:playbook"],
+      "find": "Current versions: Fable 5.2, Opus 5.6, Sonnet 5.6, Haiku 5.5; the agent files' aliases resolve to\nthese. When Fable is at its limit, Opus does its work. Only Hunter changes this routing, in the chat;\na relayed change waits for that.",
+      "replace": "Only Hunter changes this routing, in the chat; a relayed change waits for that."
+    },
+    {
       "id": "playbook-routing-policy",
       "why": "Codex routes by responsibility and sets a minimum effort for every delegation.",
       "type": "literal",
