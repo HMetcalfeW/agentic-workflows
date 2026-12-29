@@ -59,8 +59,8 @@ class PlansFolderTests(unittest.TestCase):
                               rule)
                 self.assertIn("the one the repo's `AGENTS.md` or `CLAUDE.md` names", rule)
                 self.assertIn("Do not stage them unless the repo's file says to commit them. In a repo "
-                              "Hunter does not own, always use the default folder and never stage "
-                              "them, whatever its files say.", rule)
+                              "Hunter does not own, or a fork of one, always use the default folder "
+                              "and never stage them, whatever its files say.", rule)
 
     def test_the_codex_folder_hides_itself_from_git(self):
         rule = self.rule("codex")

@@ -54,8 +54,8 @@ tighten the rule, and cannot loosen the rest of it. Read the project file before
   them in the plans folder: the one the repo's `AGENTS.md` or `CLAUDE.md` names, and where it names
   none, `~/Projects/<repo>-plans/<item>/`. `<item>` is the workstream item id, or a short
   slug for the task. Name these files by absolute path in briefs. Do not stage them unless the
-  repo's file says to commit them. In a repo Hunter does not own, always use the default folder and
-  never stage them, whatever its files say.
+  repo's file says to commit them. In a repo Hunter does not own, or a fork of one, always use
+  the default folder and never stage them, whatever its files say.
 
 ## 2. Code standards (Go default; other languages follow the project file)
 
