@@ -409,14 +409,14 @@ class ApplyTests(CloseCase):
         self.assertIn("ok      branch feat/alpha is already gone", out)
         self.assert_closed("beta")
 
-    def test_a_second_run_says_it_is_already_closed(self):
+    def test_a_second_run_says_it_is_already_archived(self):
         self.make()
         self.applied()
         before = self.snapshot()
         for apply in (False, True):
             result = self.close(apply=apply)
             self.assertEqual((result.code, result.out), (
-                0, "alpha is already closed (archive/alpha.md); nothing to do\n"))
+                0, "alpha is already archived (archive/alpha.md); nothing it records is left\n"))
         self.assertEqual(before, self.snapshot())
 
     def test_after_a_stop_between_the_worktree_and_the_branch(self):
@@ -727,8 +727,8 @@ class GitRefusalTests(CloseCase):
         self.assertNotEqual(stopped.returncode, 0)
         self.make_item(worktree="")
         self.use_gh(view=view(self.tip))
-        self.refused("REFUSE  feat/alpha is checked out in %s, which alpha does not record"
-                     % self.tree)
+        self.refused("REFUSE  feat/alpha is held by an unfinished bisect or rebase in %s; finish "
+                     "or abort that there first" % self.tree)
 
     def test_another_worktree_inside_an_ignored_folder(self):
         self.make()

@@ -691,6 +691,7 @@ class Probes(object):
     def __init__(self):
         self._procs = self._cwds = None
         self._ran = set()
+        self.cwds_whole = False     # True when cwds() is known to list every process
 
     def procs(self):
         if "ps" not in self._ran:
@@ -709,6 +710,8 @@ class Probes(object):
             done = run_probe(["lsof", "-nP", "-d", "cwd", "-Fpn"], 10)
             if done is not None:
                 self._cwds = parse_lsof(done.stdout.decode("utf-8", "replace"))
+                # exit 1 is normal for lsof; a signal or a table without this very process is not
+                self.cwds_whole = done.returncode >= 0 and os.getpid() in (self._cwds or {})
         return self._cwds
 
 
@@ -1435,22 +1438,27 @@ def check_board_guard(ctx):
                "(`ws adopt` cannot repair this)")
 
 
-def warn_discard(ctx):
+def lost_lines(ctx):
+    """The lines of the board's region that the items, as they were read, do not generate."""
     board = ctx.board
     if board.span is None:
-        return
+        return []
     current = board.lines[board.span[0]:board.span[1] + 1]
     # a board from before the Priority and Size columns is regenerated without a word, unless
     # it also holds a hand edit, which is judged against the layout it was written in
     expected = generate_region(ctx.items, old=is_old_region(current))
     if current == expected:
-        return
+        return []
     gone = collections.Counter(current) - collections.Counter(expected)
     lost = []
     for line in current:
         if gone.get(line, 0) > 0:
             gone[line] -= 1
             lost.append(line)
+    return lost
+
+
+def warn_discard(lost):
     if not lost:
         return
     warn("BOARD.md differs from what the items generate; discarding these lines:")
@@ -1508,8 +1516,11 @@ def run_mutation(args, action, ident=True, guard=True, board="write"):
         ctx.board_mode = board
         if guard:
             check_board_guard(ctx)
-            warn_discard(ctx)
+        # compared before the action changes the items, told only when the board will be written
+        lost = lost_lines(ctx) if guard else []
         action(ctx)
+        if ctx.board_mode != "none":
+            warn_discard(lost)
         finish(ctx)
     emit(ctx)
     return ctx.exit_code
@@ -1963,7 +1974,9 @@ def ready_items(ctx):
     """(queued items with no claim whose dependencies landed, in work order; notes)."""
     ready, notes = [], []
     for item in sorted_items(ctx):
-        if not item.parsed or item.state() != "queued" or item.stem in ctx.claims:
+        if not item.parsed or item.state() != "queued":
+            continue
+        if item.stem in ctx.claims or item.stem in ctx.badclaims:
             continue
         blockers = [d for d in item.deps() if not landed(ctx, d)]
         for dep in blockers:
@@ -2243,6 +2256,9 @@ def held_seconds(claim):
 
 
 def claim_row(ctx, item):
+    if item.stem in ctx.badclaims:
+        return {"holder": "", "tool": "", "verdict": "UNREADABLE", "held_seconds": None,
+                "idle_seconds": None}
     claim = ctx.claims.get(item.stem)
     if claim is None:
         return None
@@ -2275,19 +2291,40 @@ def stalled_why(row):
     claim = row["claim"]
     if claim is None:
         return "%s, no claim" % row["state"]
+    if claim["verdict"] == "UNREADABLE":
+        return "%s, claim cannot be read: ws check" % row["state"]
     return "%s, claim STALE (idle %s): ws takeover %s" % (
         row["state"], fmt_idle(claim["idle_seconds"]), row["id"])
+
+
+def short_branch(name):
+    """A recorded branch name without a leading refs/heads/, in whatever case that is written."""
+    prefix = "refs/heads/"
+    return name[len(prefix):] if name.lower().startswith(prefix) else name
+
+
+def matching_branches(name, branches):
+    """The local branches a recorded name can mean, however the record spells it.
+
+    That is the name itself, with or without refs/heads/, or else those that differ only in case.
+    """
+    name = short_branch(name)
+    return [name] if name in branches else sorted(b for b in branches if b.lower() == name.lower())
 
 
 def left_over(ctx, item, branches):
     """What a not-closed item still has on this machine; None means git could not tell."""
     if branches is None:
         return {"worktree": None, "branch": None}
-    return {"worktree": bool(worktree_dirs(ctx.q, item)), "branch": item.get("branch") in branches}
+    return {"worktree": bool(worktree_dirs(ctx.q, item)),
+            "branch": bool(matching_branches(item.get("branch"), branches))}
 
 
 def sort_items(ctx, doc, prs, branches):
-    """Puts every item that is not queued into its one section, and counts the rest."""
+    """Puts every item that is not queued into its one section, and counts the rest.
+
+    A queued item whose claim cannot be read needs a person: nobody can claim it as it is.
+    """
     needs = []
     for item in sorted_items(ctx):
         state = item.state() if item.parsed else None
@@ -2296,14 +2333,15 @@ def sort_items(ctx, doc, prs, branches):
             continue
         if state == "queued":
             doc["counts"]["queued"] += 1
-            continue
+            if item.stem not in ctx.badclaims:
+                continue
         row = item_row(ctx, item, prs)
         if state in ("blocked", "staged"):
             why = next_paragraph(item) or item.get("title")
             needs.append((ready_key(item), dict(row, reason=state, why=why)))
         elif state in LANDED:
             doc["not_closed"].append(dict(row, left=left_over(ctx, item, branches)))
-        elif row["claim"] is None or row["claim"]["verdict"] == "STALE":
+        elif row["claim"] is None or row["claim"]["verdict"] in ("STALE", "UNREADABLE"):
             needs.append((ready_key(item), dict(row, reason="stalled", why=stalled_why(row))))
         else:
             doc["running"].append(row)
@@ -2315,13 +2353,13 @@ def sort_items(ctx, doc, prs, branches):
 def open_pr_rows(ctx, prs):
     items = [ctx.items[i] for i in sorted(ctx.items) if ctx.items[i].parsed]
     refs = {it.stem: parse_pr_ref(it.get("pr")) for it in items}
+    shown_prs = [p for p in prs if p.state in ("open", "draft")]
+    heads = {p.head for p in shown_prs if p.head}
     rows = []
-    for pr in sorted(prs, key=lambda p: p.number, reverse=True):
-        if pr.state not in ("open", "draft"):
-            continue
+    for pr in sorted(shown_prs, key=lambda p: p.number, reverse=True):
         named = [i for i, ref in refs.items() if ref and same_pr(ref, pr)]
         if not named:
-            named = [it.stem for it in items if pr.head and it.get("branch") == pr.head]
+            named = [it.stem for it in items if pr.head in matching_branches(it.get("branch"), heads)]
         rows.append({"number": pr.number, "url": pr.url, "title": pr.title,
                      "draft": pr.state == "draft", "head": pr.head, "base": pr.base,
                      "items": named})
@@ -2335,15 +2373,17 @@ def unnamed_merged(ctx, prs, worktrees, branches):
     """
     merged = {(p.head, p.head_oid): p.number for p in prs
               if p.state == "merged" and p.head and p.head_oid}
-    named, taken, unparsed = set(), {fold(ctx.q.main)}, []
+    # the main checkout and the branch it is on are in use, whatever was merged from them
+    named, taken, unparsed = {t.branch for t in worktrees[:1]}, {fold(ctx.q.main)}, []
     for stem, item in sorted(ctx.items.items()):
         trees, names = recorded(item)
+        names = {found for name in names for found in matching_branches(name, branches)}
         keys = path_keys(ctx.q, trees)
         if item.parsed:
             named.update(names)
             taken.update(keys)
         else:
-            unparsed.append((stem, set(names), keys))
+            unparsed.append((stem, names, keys))
     trees = [{"path": t.path, "branch": t.branch, "pr": merged[(t.branch, t.head)]}
              for t in worktrees[1:]
              if (t.branch, t.head) in merged and t.branch not in named
@@ -2500,6 +2540,9 @@ def status_lines(ctx, doc, worktrees, branches):
     if doc["counts"]["invalid"]:
         out.append("%d item(s) do not parse or have an unknown state: ws check"
                    % doc["counts"]["invalid"])
+    if ctx.badclaims:
+        out.append("%d claim(s) cannot be read: %s: ws check" % (
+            len(ctx.badclaims), ", ".join(plain(name) for name in ctx.badclaims)))
     return out
 
 
@@ -2568,16 +2611,30 @@ def path_keys(queue, raws):
     return set(fold(os.path.realpath(o)) for raw in raws for o in worktree_options(queue, raw))
 
 
-def branch_in_use(tree):
-    """The branch a detached worktree is rebasing or bisecting, else None."""
-    gdir = git_dir_of(tree)
-    for name in ("rebase-merge/head-name", "rebase-apply/head-name", "BISECT_START"):
+# in a worktree's git folder: what a rebase or a bisect that has not finished holds
+HOLDING_FILES = ("rebase-merge/head-name", "rebase-merge/update-refs", "rebase-apply/head-name",
+                 "BISECT_START")
+
+
+def branches_in_use(tree):
+    """Answer(the branches an unfinished rebase or bisect in a worktree holds, whatever it is on)."""
+    gdir, found, prefix = git_dir_of(tree), set(), "refs/heads/"
+    # with no git folder, .git tells a worktree that is gone from one that cannot be looked at
+    for name in HOLDING_FILES if gdir else (".git",):
+        path = os.path.join(gdir or tree, name)
         try:
-            text = read_text(os.path.join(gdir or tree, name)).strip()
-        except OSError:
+            text = read_text(path)
+        except (FileNotFoundError, NotADirectoryError):
             continue
-        return text[len("refs/heads/"):] if text.startswith("refs/heads/") else text
-    return None
+        except OSError as exc:
+            return Answer(None, "%s cannot be read: %s" % (shown(path), exc.strerror))
+        if not gdir:
+            return Answer(None, "%s names no git folder" % shown(path))
+        # update-refs has three lines for each branch: the ref, its old commit and its new one
+        found.update(line[len(prefix):] for line in text.split("\n") if line.startswith(prefix))
+        if name == "BISECT_START":
+            found.add(text.strip())     # git writes the short name here
+    return Answer(found, None)
 
 
 def recorded(item):
@@ -2737,11 +2794,12 @@ class Close(object):
         self.is_ref = self.branch.lower().startswith("refs/")
         usable = BRANCH_RE.fullmatch(self.branch) and not self.is_ref
         self.usable = self.branch if usable else ""
-        self.lines, self.refusals = [], 0
+        self.lines, self.refusals = [], []
         self.listed, self.branches = [], {}
         self.entry = None     # the listed worktree the item records
         self.tree = None      # the folder to remove, when it passed far enough to be named
         self.tip = None       # the commit of the local branch, when there is one to delete
+        self.status = None    # what git status said of the worktree
         self.ignored = []
         self.pr = None        # the PR number, once gh proved the merge
 
@@ -2753,12 +2811,54 @@ class Close(object):
 
     def refuse(self, text):
         self.lines.append("REFUSE  " + text)
-        self.refusals += 1
+        self.refusals.append(text)
 
     def run(self):
         self.check_queue()
         self.check_git()
         self.check_pr()
+
+    def check_again(self):
+        """Every check but the PR's once more, on fresh answers; dies when anything differs.
+
+        gh may have taken seconds to answer, and any process can work in the worktree meanwhile.
+        """
+        self.ctx.probes, self.ctx._own = Probes(), None
+        if self.tree:
+            self.ctx.probes.cwds()      # lsof is the slow one, so it goes first
+        again = Close(self.ctx, self.iid, self.item)
+        again.check_queue()
+        again.check_git()
+        if not again.refusals:
+            again.last_look()
+        changed = again.refusals or [
+            "%s was %s and is now %s" % (name, shown(was), shown(now))
+            for (name, was), (_, now) in zip(self.facts(), again.facts()) if was != now]
+        if changed:
+            die(3, "changed since the first checks: %s; nothing was changed. Look at it, then run "
+                   "ws close %s again" % ("; ".join(changed), self.iid))
+
+    def last_look(self):
+        """Reads the status, HEAD and the branch anew: walking the ignored folders takes a while.
+
+        HEAD goes last, because git worktree remove does not check it.
+        """
+        if self.tree:
+            got = worktree_status(self.tree)
+            if got.reason:
+                return self.refuse("cannot inspect git in %s: %s" % (shown(self.tree), got.reason))
+            if got.data != self.status:
+                return self.refuse("git status of %s changed while ws looked at it" % (
+                    shown(self.tree)))
+        if self.read_repository():
+            self.entry = self.listed_at(self.tree) if self.tree else None
+            self.tip = self.branches.get(self.usable)
+
+    def facts(self):
+        """(name, value) of what a removal rests on, to compare two looks and to print."""
+        head = self.entry and "%s at %s" % (self.entry.branch or "detached", self.entry.head)
+        return [("the worktree", self.tree or "gone"), ("HEAD of the worktree", head or "gone"),
+                ("branch %s" % self.usable, self.tip or "gone")]
 
     # -- the queue
 
@@ -2804,8 +2904,8 @@ class Close(object):
     def check_other_items(self):
         if not self.trees and not self.branch:
             return
-        mine = path_keys(self.ctx.q, self.trees)
-        before = self.refusals
+        mine, my_branch = path_keys(self.ctx.q, self.trees), short_branch(self.branch).lower()
+        before = len(self.refusals)
         for stem, other in sorted(self.ctx.items.items()):
             if stem == self.iid:
                 continue
@@ -2816,7 +2916,7 @@ class Close(object):
                 continue
             trees, branches = recorded(other)
             what = "worktree" if mine & path_keys(self.ctx.q, trees) else ""
-            if not what and self.branch and self.branch.lower() in [b.lower() for b in branches]:
+            if not what and my_branch and my_branch in [short_branch(b).lower() for b in branches]:
                 what = "branch"
             if not what:
                 continue
@@ -2829,7 +2929,7 @@ class Close(object):
             if claimed:
                 self.refuse("%s (%s) records the same %s and has %s; release or close that item "
                             "first" % (plain(stem), state, what, claimed))
-        if self.refusals == before:
+        if len(self.refusals) == before:
             self.ok("no other item that is open or claimed records the worktree or the branch")
 
     def other_claim(self, stem, item):
@@ -2870,6 +2970,9 @@ class Close(object):
         self.listed, self.branches = trees.data, branches.data
         return True
 
+    def listed_at(self, path):
+        return next((t for t in self.listed if same_dir(t.path, path)), None)
+
     def check_worktree(self, raw):
         options = worktree_options(self.ctx.q, raw)
         found = next((o for o in options if os.path.isdir(o)), None)
@@ -2877,7 +2980,7 @@ class Close(object):
         if found is None:
             return self.check_gone(raw)
         path = os.path.realpath(found)
-        self.entry = next((t for t in self.listed if same_dir(t.path, path)), None)
+        self.entry = self.listed_at(path)
         if self.entry is None:
             return self.refuse("%s is not a worktree of this repository" % shown(path))
         if self.entry == self.listed[0] or same_dir(path, self.main):
@@ -2920,7 +3023,7 @@ class Close(object):
         reason = top.reason or got.reason
         if reason:
             return self.refuse("cannot inspect git in %s: %s" % (shown(self.tree), reason))
-        dirty, ignored = got.data
+        self.status = dirty, ignored = got.data
         self.check_changes(dirty)
         self.check_ignored(ignored)
 
@@ -2963,6 +3066,9 @@ class Close(object):
         if cwds is None:
             return self.refuse("lsof could not be run, so ws cannot tell whether a process works "
                                "in %s" % shown(self.tree))
+        if not self.ctx.probes.cwds_whole:
+            return self.refuse("lsof did not list every process, so ws cannot tell whether one "
+                               "works in %s" % shown(self.tree))
         # the caller's own session counts here: removing its folder would break it
         busy = [pid for pid in sorted(cwds) if pid != os.getpid()
                 and (inside(cwds[pid], self.tree) or inside(lsof_path(cwds[pid]), self.tree))]
@@ -3013,11 +3119,19 @@ class Close(object):
         for other in self.listed:
             if other == self.entry or other.bare:
                 continue
-            if other.branch == name or (other.branch is None and branch_in_use(other.path) == name):
+            if other.branch == name:
                 self.refuse("%s is checked out in %s, which %s does not record" % (
                     name, shown(other.path), self.iid))
+                continue
+            held = branches_in_use(other.path)
+            if held.reason:
+                self.refuse("cannot inspect git in %s: %s" % (shown(other.path), held.reason))
+            elif name in held.data:
+                # git branch -d checks this too, but update-ref, which deletes the branch, does not
+                self.refuse("%s is held by an unfinished bisect or rebase in %s; finish or abort "
+                            "that there first" % (name, shown(other.path)))
         if name not in self.branches:
-            near = sorted(b for b in self.branches if b.lower() == name.lower())
+            near = matching_branches(name, self.branches)
             if near:
                 return self.refuse("there is no branch %s, but there is %s, which differs only in "
                                    "case; record the name as git has it: ws set %s branch=NAME" % (
@@ -3155,23 +3269,7 @@ class Close(object):
         out.append("archive items/%s.md to archive/%s.md" % (self.iid, self.iid))
         return ["would   " + line for line in out]
 
-    def recheck_ignored(self):
-        # git worktree remove deletes ignored files without a word, so look again right before it.
-        # A small window remains: a file written after this look and before git gets to it is lost.
-        got = worktree_status(self.tree)
-        if not got.reason:
-            got = sort_ignored(self.tree, got.data[1])
-        if got.reason:
-            die(3, "cannot inspect git in %s: %s; nothing was changed" % (shown(self.tree),
-                                                                         got.reason))
-        _, unknown, held = got.data
-        if unknown:
-            die(3, "%s; nothing was changed" % ignored_text(self.tree, unknown))
-        if held:
-            die(3, "%s; nothing was changed" % held_text(self.tree, held))
-
     def remove_worktree(self):
-        self.recheck_ignored()
         # the -c reaches the status git itself runs before it deletes; no timeout, because a
         # git killed halfway through a removal leaves half a worktree
         done = run_git(EXACT_STATUS + ["-c", "status.showUntrackedFiles=normal", "worktree",
@@ -3232,6 +3330,10 @@ class Close(object):
 
     def apply(self):
         """git first: the item is the only record of the worktree and branch until they are gone."""
+        # a small window remains: what changes after these checks and before git gets to it is lost
+        # when git itself does not look, as with an ignored file or a commit on no branch
+        if self.tree or self.tip:
+            self.check_again()
         if self.tree:
             self.remove_worktree()
         if self.tip:
@@ -3251,14 +3353,46 @@ def say(lines):
     sys.stdout.flush()
 
 
+def archived_left(ctx, iid):
+    """What an archived item's record leaves to say: what is still there, or what cannot be told."""
+    path, item = ctx.q.p("archive", iid + ".md"), None
+    if is_regular(path):
+        try:
+            item = Item(iid, read_text(path))
+        except OSError:
+            pass
+    if item is None or not item.parsed:
+        return ["that file cannot be read, so ws cannot tell whether its worktree or branch is left"]
+    found = []
+    for raw in item.worktrees():
+        found += ["its worktree %s is still there" % shown(option)
+                  for option in worktree_options(ctx.q, raw) if os.path.lexists(option)][:1]
+    close = Close(ctx, iid, item)
+    if close.branch and not close.read_repository():
+        return found + close.refusals
+    return found + ["its branch %s is still there" % plain(name)
+                    for name in matching_branches(close.branch, close.branches)]
+
+
+def close_archived(ctx, iid):
+    text = "%s is already archived (archive/%s.md)" % (iid, iid)
+    left = archived_left(ctx, iid)
+    if not left:
+        ctx.out.append(text + "; nothing it records is left")
+        return
+    text += ", but %s. ws close does not act on an archived item" % ", and ".join(left)
+    if ctx.args.apply:
+        die(3, text + "; nothing was changed")
+    ctx.out.append(text)
+    ctx.exit_code = 1
+
+
 def act_close(ctx):
     iid, apply = ctx.args.id, ctx.args.apply
     if not apply:
         ctx.board_mode = "none"
-    if (ID_RE.fullmatch(iid) and iid not in ctx.items and iid in ctx.archived
-            and is_regular(ctx.q.p("archive", iid + ".md"))):
-        ctx.out.append("%s is already closed (archive/%s.md); nothing to do" % (iid, iid))
-        return
+    if ID_RE.fullmatch(iid) and iid not in ctx.items and iid in ctx.archived:
+        return close_archived(ctx, iid)
     close = Close(ctx, iid, get_item(ctx, iid))
     close.run()
     report = ["ws close %s%s: %s" % (iid, "" if apply else " (dry run)",
@@ -3266,7 +3400,7 @@ def act_close(ctx):
     if close.refusals:
         end = ("refused: %d reason(s); nothing %s. To archive and leave the worktree and branch "
                "alone: ws archive %s --as %s" % (
-                   close.refusals, "changed" if apply else "would change", iid, ctx.me))
+                   len(close.refusals), "changed" if apply else "would change", iid, ctx.me))
         if apply:
             say(report)
             die(3, end)

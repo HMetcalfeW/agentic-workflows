@@ -151,13 +151,16 @@ ws close alpha --apply --as claude-a
   that a package manager keeps under `.build/` (in a `checkouts` or `repositories` folder),
   `.terraform/modules/` or `node_modules/` does not count, and is deleted with its folder. The PR
   must be in a repository that a remote of the main checkout names. Otherwise it changes nothing and
-  prints every reason.
+  prints every reason. `--apply` repeats the checks after the last answer from `gh`; what another
+  process changes in the worktree in the moment between the last check and git's removal can still
+  be lost.
 - Do what a refusal says, then run it again. Never reach for `git worktree remove --force` or
   `git branch -D` instead. If a reason cannot be cleared, leave the worktree and tell the owner.
 - Run it from the main checkout, not from inside the worktree it removes. A second run after a
   failure picks up where the first stopped.
 - It never touches the remote branch or anything the item does not record. `ws archive alpha`
-  still archives an item and leaves its worktree and branch alone.
+  still archives an item and leaves its worktree and branch alone. On an archived item `ws close`
+  only names what is left of them.
 
 ## 5. When a claim blocks you
 

@@ -1,15 +1,18 @@
 """Shared fixtures for the ws tests: a temp queue, stub ps and lsof, and a CLI runner.
 
 The ps and lsof stubs print the contents of the file named by WS_FAKE_PS or WS_FAKE_LSOF and exit
-1 with no output when the variable is unset, which is the "could not tell" case. The ps stub also
-prints a row for its parent (the ws process under test) unless WS_FAKE_PS_NOSELF is set, because a
-real ps always lists the caller and ws treats a table without it as partial.
+1 with no output when the variable is unset, which is the "could not tell" case. Both also print a
+row for their parent (the ws process under test) unless WS_FAKE_PS_NOSELF or WS_FAKE_LSOF_NOSELF is
+set, because the real ones always list the caller and ws treats a table without it as partial. The
+lsof stub exits 1 with its table, as the real one often does, and kills itself after printing it
+when WS_FAKE_LSOF_KILLED is set.
 
 The gh stub is always first on PATH, so no test reaches the real gh. It appends its arguments to
 $WS_GH_LOG (its working directory to $WS_GH_LOG.cwd, and the variables that could point it at
 another repository to $WS_GH_LOG.env), then prints $WS_FAKE_GH/view.json or list.json for
-`pr view` and `pr list`; for `pr list -R REPO` it prefers $WS_FAKE_GH/REPO/list.json. It exits 1
-when WS_FAKE_GH is unset. bin/ws never reads these variables; only the stubs do.
+`pr view` and `pr list`; for `pr list -R REPO` it prefers $WS_FAKE_GH/REPO/list.json. Before it
+answers `pr list` it runs $WS_FAKE_GH/during.sh when there is one, for what happens meanwhile. It
+exits 1 when WS_FAKE_GH is unset. bin/ws never reads these variables; only the stubs do.
 
 The git wrapper is added by use_git_wrapper(). It appends the arguments of every git call that ws
 makes to $WS_GIT_LOG, sources $WS_GIT_HOOK first when the arguments hold $WS_GIT_HOOK_ON, and then
@@ -36,7 +39,10 @@ from unittest import mock
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WS = os.environ.get("WS_TEST_BIN") or os.path.join(REPO, "bin", "ws")
-STUB = '#!/bin/sh\n[ -n "${%s:-}" ] && cat "$%s"\n'
+LSOF_STUB = ('#!/bin/sh\n[ -n "${WS_FAKE_LSOF:-}" ] || exit 1\ncat "$WS_FAKE_LSOF"\n'
+             '[ -z "${WS_FAKE_LSOF_NOSELF:-}" ] && [ -s "$WS_FAKE_LSOF" ] && '
+             'printf "p%s\\nfcwd\\nn/\\n" "$PPID"\n'
+             '[ -n "${WS_FAKE_LSOF_KILLED:-}" ] && kill -9 $$\nexit 1\n')
 PS_STUB = ('#!/bin/sh\n[ -n "${WS_FAKE_PS:-}" ] || exit 1\ncat "$WS_FAKE_PS"\n'
            '[ -n "${WS_FAKE_PS_NOSELF:-}" ] && exit 0\n'
            'grep -q "[^[:space:]]" "$WS_FAKE_PS" && echo "$PPID 100 Tue Dec  8 12:30:00 2026 python3 ws"\n'
@@ -58,6 +64,7 @@ fi
 case "$1 $2" in
   "pr view") cat "$WS_FAKE_GH/view.json" ;;
   "pr list")
+    [ -f "$WS_FAKE_GH/during.sh" ] && . "$WS_FAKE_GH/during.sh"
     if [ "$3" = -R ] && [ -f "$WS_FAKE_GH/$4/list.json" ]; then
       cat "$WS_FAKE_GH/$4/list.json"
     else
@@ -150,7 +157,7 @@ class WsCase(unittest.TestCase):
         self.stubs = os.path.join(self.tmp, "stubs")
         os.makedirs(self.stubs)
         self.write_stub("ps", PS_STUB)
-        self.write_stub("lsof", STUB % ("WS_FAKE_LSOF", "WS_FAKE_LSOF"))
+        self.write_stub("lsof", LSOF_STUB)
         self.ps_file = os.path.join(self.tmp, "ps.txt")
         self.lsof_file = os.path.join(self.tmp, "lsof.txt")
         self.use_ps(PS_DEFAULT)
@@ -240,7 +247,8 @@ class WsCase(unittest.TestCase):
         env.update(self._gh)
         env.pop("WS_FAKE_PS", None)
         env.pop("WS_FAKE_LSOF", None)
-        env.pop("WS_FAKE_PS_NOSELF", None)
+        for name in ("WS_FAKE_PS_NOSELF", "WS_FAKE_LSOF_NOSELF", "WS_FAKE_LSOF_KILLED"):
+            env.pop(name, None)
         if self._ps is not None:
             env["WS_FAKE_PS"] = self.ps_file
         if self._lsof is not None:

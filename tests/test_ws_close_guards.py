@@ -228,7 +228,8 @@ class ExactStatusTests(HookCase):
         self.applied()
         calls = [line for line in self.git_calls()
                  if "--porcelain -z --ignored" in line or "worktree remove" in line]
-        self.assertEqual(len(calls), 3, calls)
+        # the check, the check again, the last look and the removal
+        self.assertEqual(len(calls), 4, calls)
         for line in calls:
             self.assertTrue(line.startswith(EXACT), line)
 
@@ -491,7 +492,6 @@ class GuardTests(HookCase):
         close.main, close.tree, close.iid = self.tmp, os.path.join(self.tmp, "gone"), "alpha"
         done = mock.Mock(returncode=0)
         with mock.patch.object(ws, "run_git", return_value=done) as run_git, \
-                mock.patch.object(ws.Close, "recheck_ignored"), \
                 contextlib.redirect_stdout(io.StringIO()):
             close.remove_worktree()
         (argv, _), kwargs = run_git.call_args

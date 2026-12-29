@@ -219,7 +219,7 @@ covered by bash 3.2. The `codex-*` cases use a stub `codex` and their own throwa
 your `~/.codex`, `~/.agents` or `~/.gitconfig`.
 
 A separate `ws` job runs the tool's own tests and the agent and policy checks in
-`tests/test_agent_tools.py`, `python3 -m unittest discover -s tests`, on Linux
-with Python 3.9 and the current 3.x, and on macOS with the current 3.x and the system Python. The
+`tests/test_agent_tools.py`, with `python3 tests/run.py`, on Linux with Python 3.9 and the current
+3.x, and on macOS with the current 3.x; the macOS system Python has a row of its own. The
 `ws-install` bootstrap case checks the copy: a fresh install, backup of a file or link already in
 the way, no pickup of an edit to `bin/ws` until bootstrap runs again, and a no-op rerun.

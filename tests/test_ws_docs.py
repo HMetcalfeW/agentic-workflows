@@ -38,6 +38,20 @@ class BoundsPageTests(unittest.TestCase):
                               "node_modules/", "deleted with"):
                     self.assertIn(words, text)
 
+    def test_the_window_that_is_left_is_named(self):
+        for path, start in (("docs/permissions.md", "## The `ws` command"),
+                            ("skills/workstream/SKILL.md", "Then close the item.")):
+            with self.subTest(page=path):
+                self.assertIn("in the moment between the last check and git's removal can still be "
+                              "lost", between(path, start, "\n## "))
+
+    def test_setup_names_the_command_ci_runs(self):
+        with open(os.path.join(REPO, "docs/setup.md"), encoding="utf-8") as handle:
+            text = " ".join(handle.read().split())
+        self.assertIn("`python3 tests/run.py`", text)
+        self.assertIn("the macOS system Python has a row of its own", text)
+        self.assertNotIn("unittest discover", text)
+
     def test_codex(self):
         text = between("docs/codex.md", "`gh issue view`, and `ws`", "**no rule**")
         self.assert_says(text)

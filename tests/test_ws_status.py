@@ -203,6 +203,27 @@ class SectionTests(StatusCase):
         self.assertEqual(doc["needs_person"], [])
         self.use_ps(PS_DEFAULT)
 
+    def test_a_claim_that_cannot_be_read_is_not_taken_for_no_claim(self):
+        self.add_item("free")
+        self.add_item("held", priority="P1")
+        self.add_item("busy", state="building")
+        self.add_item("over", state="done")
+        self.write("claims/held", "x")
+        for name in ("busy", "over"):
+            os.symlink(self.tmp, self.path("claims/" + name))
+        text, doc = self.both()
+        for iid, state in (("held", "queued"), ("busy", "building")):
+            row = row_of(text[NEEDS][1], iid)
+            self.assertEqual(row.split()[1], "stalled")
+            self.assertIn("%s, claim cannot be read: ws check" % state, row)
+        self.assertEqual([r["id"] for r in doc["next_ready"]], ["free"])
+        self.assertEqual(doc["counts"]["ready"], 1)
+        self.assertEqual(self.ok("ready").out, "free  Title of free\n")
+        rows = by_id(doc["needs_person"] + doc["not_closed"])
+        self.assertEqual({i: r["claim"]["verdict"] for i, r in rows.items()},
+                         dict.fromkeys(("held", "busy", "over"), "UNREADABLE"))
+        self.assertIn("\n3 claim(s) cannot be read: busy, held, over: ws check\n", self.text())
+
     def test_next_ready_keeps_the_ws_ready_order(self):
         self.add_item("c-plain")
         self.add_item("b-small", priority="P2", size="S")
@@ -308,11 +329,17 @@ class GitTests(StatusCase):
                       worktree=os.path.join(self.tmp, "gone"))
         self.add_item("only-tree", state="done", worktree=both, branch="feat/deleted")
         self.add_item("nothing", state="verified", branch="feat/deleted")
+        self.add_item("no-branch", state="done")
+        self.add_item("as-ref", state="done", branch="refs/heads/feat/both")
+        self.add_item("other-case", state="done", branch="Feat/Both")
         want = {"both": ("left: worktree, branch", True, True),
                 "relative": ("left: worktree, branch", True, True),
                 "only-branch": ("left: branch", False, True),
                 "only-tree": ("left: worktree", True, False),
-                "nothing": ("left: nothing", False, False)}
+                "nothing": ("left: nothing", False, False),
+                "no-branch": ("left: nothing", False, False),
+                "as-ref": ("left: branch", False, True),
+                "other-case": ("left: branch", False, True)}
         text, doc = self.both()
         data = by_id(doc["not_closed"])
         for iid, (shown, tree, branch) in want.items():
@@ -576,6 +603,58 @@ class UnreadableItemTests(StatusCase):
         self.assertNotIn("feat/gone", " ".join(rows))
 
 
+class RecordedSpellingTests(StatusCase):
+    """A branch recorded with refs/heads/ or in another case is still named by its item."""
+
+    def setUp(self):
+        StatusCase.setUp(self)
+        self.add_real_worktree("wt-gone", "feat/gone")
+        head = self.git("rev-parse", "HEAD")
+        self.use_gh([pull(31, "MERGED", head="feat/gone", oid=head)])
+
+    def unnamed(self, text):
+        self.write("items/alpha.md", text)
+        found = self.doc()["unnamed_merged"]
+        return [t["branch"] for t in found["worktrees"]], found["branches"], found["unreadable"]
+
+    def test_an_item_that_parses(self):
+        for name in ("refs/heads/feat/gone", "Feat/Gone"):
+            with self.subTest(branch=name):
+                self.assertEqual(self.unnamed(item_text("alpha", branch=name)), ([], [], []))
+
+    def test_an_item_that_does_not_parse(self):
+        for name in ("refs/heads/feat/gone", "Feat/Gone"):
+            with self.subTest(branch=name):
+                self.assertEqual(self.unnamed("---\nid: alpha\nbranch: %s\n" % name),
+                                 ([], [], ["alpha"]))
+
+    def test_another_branch_names_nothing(self):
+        self.assertEqual(self.unnamed(item_text("alpha", branch="refs/heads/feat/go")),
+                         (["feat/gone"], [{"name": "feat/gone", "pr": 31}], []))
+
+
+class OpenPrSpellingTests(StatusCase):
+    def items_of(self, branch, *heads):
+        self.add_item("alpha", state="review", branch=branch)
+        self.use_gh([pull(n, head=head) for n, head in enumerate(heads, 1)])
+        return {pr["head"]: pr["items"] for pr in self.doc()["open_prs"]}
+
+    def test_a_branch_recorded_in_another_spelling(self):
+        for name in ("refs/heads/feat/open", "Feat/Open"):
+            with self.subTest(branch=name):
+                self.assertEqual(self.items_of(name, "feat/open", "feat/open-2"),
+                                 {"feat/open": ["alpha"], "feat/open-2": []})
+
+    def test_the_exact_name_goes_first(self):
+        self.assertEqual(self.items_of("feat/open", "feat/open", "Feat/Open"),
+                         {"feat/open": ["alpha"], "Feat/Open": []})
+
+    def test_no_branch_names_no_pr(self):
+        for name in ("", "feat/else"):
+            with self.subTest(branch=name):
+                self.assertEqual(self.items_of(name, "feat/open", ""), {"feat/open": [], "": []})
+
+
 class MainCheckoutTests(StatusCase):
     def test_neither_the_main_checkout_nor_the_queues_folder_is_called_unnamed(self):
         self.git("checkout", "-q", "-b", "feat/in-main")
@@ -588,7 +667,7 @@ class MainCheckoutTests(StatusCase):
                      pull(2, "MERGED", head="feat/holds-queue", oid=head)])
         found = self.doc()["unnamed_merged"]
         self.assertEqual(found["worktrees"], [])
-        self.assertEqual(len(found["branches"]), 2)
+        self.assertEqual(found["branches"], [{"name": "feat/holds-queue", "pr": 2}])
 
 
 class NoItemsFolderTests(StatusCase):

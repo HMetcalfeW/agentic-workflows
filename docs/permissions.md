@@ -75,7 +75,9 @@ the branch tip in a repository that a remote of the checkout names, and the work
 unused. It refuses ignored files it does not know to be rebuildable, and a queue or a git repository
 of its own inside an ignored folder. The exception is a repository that a package manager keeps
 under `.build/` (in a `checkouts` or `repositories` folder), `.terraform/modules/` or
-`node_modules/`: it is deleted with its folder.
+`node_modules/`: it is deleted with its folder. It repeats every check on the machine after the last
+answer from `gh`; what another process changes in the worktree in the moment between the last check
+and git's removal can still be lost.
 
 No flag makes `ws` read a file, and the only programs it runs are `git`, `gh`, `ps` and `lsof`.
 `gh` runs only to read (`pr view` and `pr list`, for `ws status` and `ws close`). It is a copy

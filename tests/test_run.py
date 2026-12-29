@@ -43,9 +43,9 @@ class RunTests(unittest.TestCase):
         self.module("helper", "raise SystemExit('not a test module')\n")
         code, out = self.run_py()
         self.assertEqual(code, 0, out)
-        self.assertRegex(out, r"(?m)^test_a +2 tests +\d+\.\d s  ok$")
-        self.assertRegex(out, r"(?m)^test_b +2 tests +\d+\.\d s  ok$")
-        self.assertRegex(out, r"2 module\(s\), 4 tests, 0 failed, \d+\.\d s\n$")
+        self.assertRegex(out, r"(?m)^test_a +2 tests +0 skipped +\d+\.\d s  ok$")
+        self.assertRegex(out, r"(?m)^test_b +2 tests +0 skipped +\d+\.\d s  ok$")
+        self.assertRegex(out, r"2 module\(s\), 4 tests, 0 skipped, 0 failed, \d+\.\d s\n$")
         self.assertNotIn("----", out)
 
     def test_a_failing_module_prints_its_output_and_fails_the_run(self):
@@ -53,11 +53,11 @@ class RunTests(unittest.TestCase):
         self.module("test_good", MODULE % "print('quiet')")
         code, out = self.run_py()
         self.assertEqual(code, 1, out)
-        self.assertRegex(out, r"(?m)^test_bad +2 tests +\d+\.\d s  FAILED$")
+        self.assertRegex(out, r"(?m)^test_bad +2 tests +0 skipped +\d+\.\d s  FAILED$")
         self.assertIn("---------------- test_bad ----------------", out)
         self.assertIn("the reason it failed", out)
         self.assertNotIn("---------------- test_good", out)
-        self.assertIn("2 module(s), 4 tests, 1 failed", out)
+        self.assertIn("2 module(s), 4 tests, 0 skipped, 1 failed", out)
 
     def test_a_module_that_runs_no_test_fails_the_run(self):
         # from 3.12 unittest gives an empty module its own exit code; one that leaves while it
@@ -67,7 +67,32 @@ class RunTests(unittest.TestCase):
         code, out = self.run_py()
         self.assertEqual(code, 1, out)
         for name in ("test_empty", "test_leaves"):
-            self.assertRegex(out, r"(?m)^%s +0 tests +\d+\.\d s  FAILED$" % name)
+            self.assertRegex(out, r"(?m)^%s +0 tests +0 skipped +\d+\.\d s  FAILED$" % name)
+
+    def test_skipped_tests_are_counted(self):
+        self.module("test_some", MODULE % "self.skipTest('not here')")
+        self.module("test_worse", (MODULE % "self.skipTest('not here')").replace(
+            "        pass", "        self.fail('broken')"))
+        code, out = self.run_py()
+        self.assertEqual(code, 1, out)
+        self.assertRegex(out, r"(?m)^test_some +2 tests +1 skipped +\d+\.\d s  ok$")
+        self.assertRegex(out, r"(?m)^test_worse +2 tests +1 skipped +\d+\.\d s  FAILED$")
+        self.assertIn("2 module(s), 4 tests, 2 skipped, 1 failed", out)
+
+    def test_a_module_that_skips_every_test_fails_the_run(self):
+        self.module("test_none", (MODULE % "pass").replace(
+            "class Tests", "@unittest.skip('not here')\nclass Tests"))
+        code, out = self.run_py()
+        self.assertEqual(code, 1, out)
+        self.assertRegex(out, r"(?m)^test_none +2 tests +2 skipped +\d+\.\d s  FAILED$")
+
+    def test_more_skipped_subtests_than_tests_is_no_failure(self):
+        self.module("test_subtests", MODULE % (
+            "for number in range(3):\n            with self.subTest(number=number):\n"
+            "                self.skipTest('not here')"))
+        code, out = self.run_py()
+        self.assertEqual(code, 0, out)
+        self.assertRegex(out, r"(?m)^test_subtests +2 tests +3 skipped +\d+\.\d s  ok$")
 
     def test_a_module_that_does_not_import_fails_the_run(self):
         self.module("test_broken", "import no_such_module_here\n")
@@ -87,7 +112,7 @@ class RunTests(unittest.TestCase):
             with self.subTest(name=name):
                 code, out = self.run_py(name)
                 self.assertEqual(code, 0, out)
-                self.assertIn("1 module(s), 2 tests, 0 failed", out)
+                self.assertIn("1 module(s), 2 tests, 0 skipped, 0 failed", out)
         code, out = self.run_py("test_missing")
         self.assertEqual(code, 1, out)
 
