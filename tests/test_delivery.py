@@ -218,8 +218,9 @@ RULES = (
         "score would be needed, and bring Hunter the open findings with a recommendation.",
         BAR,
         "An open finding does not lower the score; it blocks the merge until it is closed.",
-        "5. Post the score in a PR comment, and each carried score in its own, as that definition "
-        "says.",
+        "5. In a repo Hunter owns, post the score in a PR comment, and each carried score in its "
+        "own, as that definition says.",
+        "In any other repo, post nothing.",
         "6. Where the playbook's merging rule applies, mark the PR ready and merge it yourself, "
         "from the main session, once every merge condition holds.",
         "Otherwise have the authorized maintainer merge it.",
@@ -337,8 +338,8 @@ SENTENCES = tuple((files, sentence) for files, sentences in (
         "misses it, when three fix checks in a row leave a finding open, or when a fourth full "
         "score would be needed, and bring Hunter the open findings with a recommendation.",
         BAR,
-        "Post the score in a PR comment, and each carried score in its own, as that definition "
-        "says.",
+        "In a repo Hunter owns, post the score in a PR comment, and each carried score in its "
+        "own, as that definition says. In any other repo, post nothing.",
         "Where the playbook's merging rule applies, mark the PR ready and merge it yourself, from "
         "the main session, once every merge condition holds.",
         "Judging a failed check, marking a PR ready and merging stay out of its brief.",

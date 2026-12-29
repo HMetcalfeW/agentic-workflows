@@ -52,8 +52,9 @@ tighten the rule, and cannot loosen the rest of it. Read the project file before
   Temporary files go in the session scratchpad.
 - **Plans and reports.** Plans, review reports and PR body files are not part of the change. Write
   them in the plans folder: the one the repo's `AGENTS.md` or `CLAUDE.md` names, and where it names
-  none, `~/Projects/<repo>-plans/<item>/`. `<item>` is the workstream item id, or a short slug for the task. Name these files by absolute
-  path in briefs. Do not stage them unless the repo's file says to commit them.
+  none, `~/Projects/<repo>-plans/<item>/`. `<item>` is the workstream item id, or a short
+  slug for the task. Name these files by absolute path in briefs. Do not stage them unless the
+  repo's file says to commit them.
 
 ## 2. Code standards (Go default; other languages follow the project file)
 
@@ -121,7 +122,8 @@ the bare names apply. Try the namespaced name first and fall back to the bare on
 Every request re-sends the whole context, so a long main session pays for its history at each step.
 Keep the orchestrator's context for decisions.
 
-- The main session decides, designs, briefs and inspects renders. The `runner` handles pull request
+- The main session decides, designs, briefs and inspects renders. It writes code only for a change
+  the `implement` skill calls Tiny. The `runner` handles pull request
   updates and CI watching, with the queue steps that go with them; the main session runs a single
   `ws` command itself. The `checker` runs the gates. Each returns only the result.
 - Size a work package to finish in about 60 requests. Split a larger one by file ownership. Keep a
@@ -183,7 +185,7 @@ notice you have written an announcement with no call behind it, make the call.
 - The agent that wrote code never reviews it. The reviewer gets the diff, the plan, and this
   playbook, not the author's description of the work.
 - The verifier's tier is at least the producer's tier. Haiku does not judge Sonnet's work; Sonnet
-  does not judge Opus's.
+  does not judge Opus's. Opus may judge Fable's.
 - Every review claim is marked **Confirmed** (code read, or reproduced with the command shown),
   **Refuted** (why), or **Plausible** (could not verify). Unverified claims do not ship as findings.
 

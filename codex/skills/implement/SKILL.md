@@ -18,14 +18,17 @@ using its result, starting dependent work, or ending the turn.
 
 - Read the project's `AGENTS.md` and `CLAUDE.md` if present. They override the playbook.
 - If the PR's base repo is not Hunter's, load the `upstream-pr` skill (`$upstream-pr`) before you
-  scout or build.
+  scout or build. Its handoff replaces section 6.
 - Restate the idea as one outcome sentence and a list of acceptance checks you can run. Bring
   material product, consent, or architecture ambiguity to the architect. Resolve routine
   implementation choices, state your assumptions, and continue.
 - Decide the size:
-  - **Tiny**: one or two files and no behaviour change a user would see, or a one-line fix with its
-    test. You may make the change yourself. Sections 4 to 7 still apply: gates, an independent
-    review and delivery. While it stays Tiny, you may fix what they find yourself.
+  - **Tiny**: one or two files and at most about 40 changed lines, tests not counted, with no
+    behaviour change a user would see; or a one-line fix. Either ships with a test when it changes
+    what the code does. Never Tiny: a public interface, a schema, a CLI flag, permissions, hooks, or
+    a CI or release workflow. You may make the change yourself. Sections 4 to 7 still apply: gates,
+    an independent review and delivery. While it stays Tiny, you may fix what they find yourself.
+    When it stops being Tiny, size it again and hand it to a `builder`.
   - **Small** (one package, a handful of files, no public API change): use one `builder`. Bring in
     the architect for a material decision or hard escalation.
   - **Large**: run every phase below.
@@ -111,7 +114,8 @@ deferrals with Hunter's decision. Carry the updated diff into PR review.
   full score would be needed, and bring Hunter the open findings with a recommendation. Where the
   repo names no bar, the bar is a score above 85 out of 100. An open finding does not lower the
   score; it blocks the merge until it is closed.
-5. Post the score in a PR comment, and each carried score in its own, as that definition says.
+5. In a repo Hunter owns, post the score in a PR comment, and each carried score in its own, as that
+  definition says. In any other repo, post nothing.
 6. Where the playbook's merging rule applies, mark the PR ready and merge it yourself, from the
   main session, once every merge condition holds. Otherwise have the authorized maintainer
   merge it. Verify the merge, then apply the merged result locally using the project's normal

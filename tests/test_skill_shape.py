@@ -39,20 +39,46 @@ def description(document):
 
 class PlansFolderTests(unittest.TestCase):
     CLAUDE = "where it names none, `~/Projects/<repo>-plans/<item>/`."
-    CODEX = ("where it names none, or one outside the workspace, `.workstreams/artifacts/<item>/` "
-             "inside the workspace")
+    CODEX = ("where it names none, or one outside the workspace, `.plans/<item>/` in the workspace, "
+             "because the Codex sandbox writes only there. Create `.plans/.gitignore` holding one "
+             "line, `*`, before anything else in it, so that git never sees the folder. It goes "
+             "when its worktree is removed, so before then put what must be kept in your handoff.")
 
     def rule(self, tier):
         return prose(section(skill("playbook", tier), "## 1. Non-negotiables"))
 
     def test_each_tier_names_its_own_default(self):
-        for tier, present, absent in (("", self.CLAUDE, ".workstreams/artifacts"),
+        for tier, present, absent in (("", self.CLAUDE, ".plans/"),
                                       ("codex", self.CODEX, "-plans/<item>")):
             with self.subTest(tier=tier or "claude"):
                 rule = self.rule(tier)
                 self.assertIn(present, rule)
                 self.assertNotIn(absent, rule)
+                self.assertNotIn(".workstreams/artifacts", rule)
+                self.assertIn("Plans, review reports and PR body files are not part of the change.",
+                              rule)
                 self.assertIn("the one the repo's `AGENTS.md` or `CLAUDE.md` names", rule)
+                self.assertIn("Do not stage them unless the repo's file says to commit them.", rule)
+
+    def test_the_codex_folder_hides_itself_from_git(self):
+        rule = self.rule("codex")
+        folder = re.search(r"`(\.[^`]+)/<item>/`", rule).group(1)
+        ignore, line = re.search(r"Create `([^`]+)` holding one line, `([^`]+)`", rule).groups()
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            plan = root / folder / "fix-x" / "plan.md"
+            plan.parent.mkdir(parents=True)
+            plan.write_text("plan\n", encoding="utf-8")
+
+            def git(*args):
+                return subprocess.run(["git", "-C", temp, *args], check=True, capture_output=True,
+                                      text=True).stdout
+            git("init", "-q")
+            self.assertIn(folder, git("status", "--porcelain"))
+            (root / ignore).write_text(line + "\n", encoding="utf-8")
+            self.assertEqual(git("status", "--porcelain"), "")
+            git("add", "-A")
+            self.assertEqual(git("ls-files"), "")
 
     def test_nothing_writes_plans_or_reports_to_the_old_places(self):
         paths = [ROOT / "README.md", ROOT / "docs/evals.md"]
@@ -95,14 +121,30 @@ class PlansFolderTests(unittest.TestCase):
 
 
 class ChangeSizeTests(unittest.TestCase):
-    def test_tiny_keeps_the_gates_and_the_independent_review(self):
+    TINY = (
+        "**Tiny**: one or two files and at most about 40 changed lines, tests not counted, with no "
+        "behaviour change a user would see; or a one-line fix. Either ships with a test when it "
+        "changes what the code does. Never Tiny: a public interface, a schema, a CLI flag, "
+        "permissions, hooks, or a CI or release workflow. You may make the change yourself. "
+        "Sections 4 to 7 still apply: gates, an independent review and delivery. While it stays "
+        "Tiny, you may fix what they find yourself. When it stops being Tiny, size it again and "
+        "hand it to a `builder`. - **Small**")
+
+    def test_the_whole_tiny_rule_is_pinned(self):
         for tier in TIERS:
             with self.subTest(tier=tier or "claude"):
-                frame = prose(section(skill("implement", tier), "## 0. Frame"))
-                self.assertIn("**Tiny**: one or two files and no behaviour change a user would see, "
-                              "or a one-line fix with its test. You may make the change yourself. "
-                              "Sections 4 to 7 still apply: gates, an independent review and "
-                              "delivery.", frame)
+                self.assertIn(self.TINY, prose(section(skill("implement", tier), "## 0. Frame")))
+
+    def test_the_playbook_leaves_room_for_tiny_and_for_an_opus_review_of_fable(self):
+        for tier, name in (("", "`implement` skill"),
+                           ("codex", "`implement` skill (`$implement`)")):
+            with self.subTest(tier=tier or "claude"):
+                playbook = prose(skill("playbook", tier))
+                self.assertIn("It writes code only for a change the %s calls Tiny." % name,
+                              playbook)
+        self.assertIn("Opus may judge Fable's.", prose(skill("playbook")))
+        self.assertIn("Route implementation, except a change the `implement` skill (`$implement`) "
+                      "calls Tiny, to the builder", prose(skill("playbook", "codex")))
 
     def test_the_intro_and_description_agree_with_tiny(self):
         for tier in TIERS:
@@ -131,8 +173,8 @@ class ChangeSizeTests(unittest.TestCase):
                 text = prose(skill("implement", tier))
                 self.assertIn("whether an existing SDK or package already does the job", text)
                 self.assertIn("the estimated changed lines of each PR", text)
-                self.assertIn("a new UI surface needs Hunter's pick from rendered mockups before "
-                              "any builder starts", text)
+                self.assertIn("At every size, a new UI surface needs Hunter's pick from rendered "
+                              "mockups before any builder starts.", text)
 
 
 class DeliveryStepTests(unittest.TestCase):
@@ -164,6 +206,9 @@ class DeliveryStepTests(unittest.TestCase):
 
 
 class SeenLineTests(unittest.TestCase):
+    SEEN = (" the repo's docs, its issues and earlier findings. New means you searched all three; "
+            "name any you could not search. ## 5. Handoff format")
+
     def test_the_finding_shape_has_seen_beside_an_unchanged_status(self):
         for tier in TIERS:
             with self.subTest(tier=tier or "claude"):
@@ -172,8 +217,8 @@ class SeenLineTests(unittest.TestCase):
                 lines = shape.split("```", 1)[0].splitlines()
                 self.assertIn("Status: Confirmed (how) | Refuted (why) | Plausible", lines)
                 self.assertIn("Seen: New | Known (where) | Fixed (where) | Intended (where)", lines)
-                self.assertIn("Check `Seen:` against the repo's docs, its issues and earlier "
-                              "findings.", prose(playbook))
+                rule = prose(playbook).split("Check `Seen:` against", 1)[1]
+                self.assertTrue(rule.startswith(self.SEEN), rule[:len(self.SEEN) + 40])
 
     def test_review_asks_for_seen_without_passing_earlier_scores(self):
         for tier in TIERS:
@@ -199,8 +244,48 @@ class UpstreamPrTests(unittest.TestCase):
                 self.assertIn("base repository whose owner is not Hunter",
                               description(skill("upstream-pr", tier)))
                 frame = prose(section(skill("implement", tier), "## 0. Frame"))
-                self.assertIn("If the PR's base repo is not Hunter's, load the `upstream-pr` skill",
-                              frame)
+                name = "`upstream-pr` skill" + (" (`$upstream-pr`)" if tier else "")
+                self.assertIn("If the PR's base repo is not Hunter's, load the %s before "
+                              "you scout or build. Its handoff replaces section 6." % name, frame)
+
+    def test_the_change_is_built_and_reviewed_through_implement(self):
+        for tier, name, call in (("", "implement", ""),
+                                 ("codex", "$implement", " (`$implement`)")):
+            with self.subTest(tier=tier or "claude"):
+                document = skill("upstream-pr", tier)
+                self.assertIn("This skill adds to the `implement` skill%s, which sizes, builds, checks and "
+                              "reviews the change. Load that one too before you write code. Step 6 "
+                              "here replaces its section 6." % call, prose(document))
+                handoff = prose(section(document, "## 6. Hand it to Hunter"))
+                self.assertTrue(handoff.startswith(
+                    "First have an independent reviewer review the complete change (`%s` section "
+                    "5), and close its findings. Then stage with `git add`. The handoff gives "
+                    "Hunter: - the review's result. It never goes into the project's PR, issues or "
+                    "comments; - the commit (`git commit -S --signoff`), push and `gh pr create` "
+                    "commands," % name), handoff)
+
+    def test_a_score_is_posted_only_in_a_repo_hunter_owns(self):
+        for tier in TIERS:
+            with self.subTest(tier=tier or "claude"):
+                deliver = prose(section(skill("implement", tier), "## 6. Deliver"))
+                self.assertIn("In a repo Hunter owns, post the score in a PR comment, and each "
+                              "carried score in its own, as that definition says. In any other "
+                              "repo, post nothing.", deliver)
+
+    def test_every_stop_is_there(self):
+        for tier in TIERS:
+            text = prose(skill("upstream-pr", tier))
+            for stop in (
+                "If it is already reported, being fixed, fixed, or intended, stop and tell Hunter "
+                "with the link.",
+                "If the change fixes a security hole, stop and ask Hunter before anything about it "
+                "is public.",
+                "A new feature or a design change waits until the maintainers have agreed to it",
+                "Read a script before you run it.",
+                "Tick a box only for what you did.",
+            ):
+                with self.subTest(tier=tier or "claude", stop=stop):
+                    self.assertIn(stop, text)
 
     def test_it_covers_rules_earlier_work_scope_gates_and_handoff(self):
         for tier in TIERS:
@@ -226,12 +311,18 @@ class UpstreamPrTests(unittest.TestCase):
                               "never hide it.", prose(skill("upstream-pr", tier)))
 
     def test_it_has_no_security_report_section_and_opens_nothing_itself(self):
+        # Publishing commands may appear once, in the list of what Hunter gets to run.
+        given = ("- the commit (`git commit -S --signoff`), push and `gh pr create` commands, with "
+                 "the body file's absolute path;")
         for tier in TIERS:
             with self.subTest(tier=tier or "claude"):
                 document = skill("upstream-pr", tier)
                 self.assertNotRegex(document, r"(?im)^#+ .*(secur|vulnerab)")
-                self.assertNotIn("gh pr comment", document)
-                self.assertNotIn("git push origin", document)
+                text = prose(document)
+                self.assertEqual(text.count(given), 1)
+                rest = text.replace(given, "")
+                self.assertNotRegex(rest, r"git (commit|push)|gh (api|issue|pr|release) "
+                                          r"(?!list --repo)|(?i:\bpush to\b)")
 
 
 class WritingTests(unittest.TestCase):
@@ -248,11 +339,12 @@ class WritingTests(unittest.TestCase):
         for tier in TIERS:
             with self.subTest(tier=tier or "claude"):
                 cold = prose(section(skill("writing", tier), "## 4. Cold read"))
-                for requirement in ("Start a fresh `reviewer` agent.",
-                                    "No goal, history or summary.",
-                                    "what does this say",
-                                    "Where did you get lost"):
-                    self.assertIn(requirement, cold)
+                self.assertEqual(cold, (
+                    "Start a fresh `reviewer` agent. Its brief holds the full text, one line naming "
+                    "the kind of reader, and these questions. No goal, history or summary. Tell it "
+                    "to open no file and to rewrite nothing. 1. In your own words, what does this "
+                    "say, and what are you asked to do? 2. Where did you get lost, read twice or "
+                    "guess? Quote the sentence. 3. What did you need that is missing?"))
 
     def test_upstream_pr_uses_it(self):
         for tier in TIERS:

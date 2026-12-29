@@ -10,6 +10,9 @@ description: "Prepare a contribution to a repository Hunter does not own: read i
 For a PR whose base repo is not Hunter's. A fork of it counts. The project's rules win over ours for
 the contribution. Load the `playbook` skill first (`$playbook`).
 
+This skill adds to the `implement` skill (`$implement`), which sizes, builds, checks and reviews the
+change. Load that one too before you write code. Step 6 here replaces its section 6.
+
 ## 1. Read the rules
 
 Find the base repo (`gh repo view --json isFork,parent` shows a fork's parent). Read `CONTRIBUTING`,
@@ -57,8 +60,10 @@ folder.
 
 ## 6. Hand it to Hunter
 
-Stage with `git add`. The handoff gives Hunter:
+First have an independent reviewer review the complete change (`$implement` section 5), and close
+its findings. Then stage with `git add`. The handoff gives Hunter:
 
+- the review's result. It never goes into the project's PR, issues or comments;
 - the commit (`git commit -S --signoff`), push and `gh pr create` commands, with the body file's
   absolute path;
 - draft or ready, following step 1;

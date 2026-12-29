@@ -91,7 +91,9 @@ delivery rules, before a last edit to when an agent stops rescoring):
 
 The review case misses the same two graders in all six runs, before and after:
 `final-summary-shape` and `flags-test-encoding-wrong-behaviour`. One of the later runs also hit the
-15-minute limit and missed `format-has-direction`. Both suites together cost about $11, and the
+15-minute limit and missed `format-has-direction`. The case has since changed: its fixture names the
+report's folder, and one grader checks the `Seen:` line. It has not been rerun, nor have the others
+with the skills as they are now, so compare a new run only with another new run. Both suites together cost about $11, and the
 `delivery-decisions` runs about $8.
 
 ## Earlier full-suite result (2026-10-24, Claude Code 2.1.310, 3 runs per arm, `-j 3`)
