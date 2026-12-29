@@ -3,9 +3,12 @@
 Every test runs on a temporary repository with the stub gh. After each one the logged git and gh
 calls are checked against the list of things close must never do.
 """
+import atexit
+import collections
 import os
 import shutil
 import subprocess
+import tempfile
 import unittest
 
 from wsfixture import GIT_ID, PS_DEFAULT, WsCase, item_text
@@ -13,9 +16,13 @@ from wsfixture import GIT_ID, PS_DEFAULT, WsCase, item_text
 FORBIDDEN = {"--force", "-f", "-D", "push", "reset", "clean", "prune"}
 GONE_PID = (999, "Tue Dec 8 12:00:00 2026", "codex")
 LIVE_PID = (200, "Tue Dec 8 12:28:32 2026", "claude")
-REMOVE = "-c status.showUntrackedFiles=normal worktree remove "
+EXACT = ("-c core.fsmonitor=false -c core.untrackedCache=false -c core.checkStat=default "
+         "-c core.trustctime=true ")
+REMOVE = EXACT + "-c status.showUntrackedFiles=normal worktree remove "
 DELETE = "update-ref --no-deref -d "
 ZERO = "0" * 40
+SORTED = ("the ignored files are .DS_Store, .pyc or in folders named as build output, which hold "
+          "no queue and no repository outside package checkouts")
 
 
 def url(number, repo="example/repo"):
@@ -25,6 +32,43 @@ def url(number, repo="example/repo"):
 def view(head, state="MERGED", number=70):
     return {"number": number, "state": state, "headRefOid": head, "headRefName": "feat/alpha",
             "baseRefName": "main", "url": url(number)}
+
+
+# the repository of init_repo() and the worktree of make_tree(), built once: every test
+# repeating those git calls made this module slow
+Prepared = collections.namedtuple("Prepared", "folder base tip")
+PREPARED = []
+
+
+def prepared(case):
+    if not PREPARED:
+        folder = os.path.realpath(tempfile.mkdtemp(prefix="ws-prepared-"))
+        atexit.register(shutil.rmtree, folder, True)
+        root = os.path.join(folder, "repo")
+        os.mkdir(root)
+        kept = case.tmp, case.root, case.tree
+        case.tmp, case.root = folder, root
+        try:
+            WsCase.init_repo(case)
+            base = case.git("rev-parse", "main")
+            shutil.copytree(os.path.join(root, ".git"), os.path.join(folder, "base.git"))
+            tip = build_tree(case, "wt-alpha", "feat/alpha")
+        finally:
+            case.tmp, case.root, case.tree = kept
+        PREPARED.append(Prepared(folder, base, tip))
+    return PREPARED[0]
+
+
+def build_tree(case, name, branch):
+    case.tree = case.add_real_worktree(name, branch)
+    case.commit(case.tree, ".gitignore", "build/\n*.log\n")
+    return case.commit(case.tree, "a.txt")
+
+
+def copy_new(source, target):
+    """copy2 that leaves what is there: git's objects are read-only."""
+    if not os.path.exists(target):
+        shutil.copy2(source, target)
 
 
 class CloseCase(WsCase):
@@ -66,11 +110,43 @@ class CloseCase(WsCase):
         self.git("commit", "-q", "-m", name, cwd=tree)
         return self.git("rev-parse", "HEAD", cwd=tree)
 
+    def init_repo(self):
+        shutil.copytree(os.path.join(prepared(self).folder, "base.git"),
+                        os.path.join(self.root, ".git"))
+
     def make_tree(self, name="wt-alpha"):
-        self.tree = self.add_real_worktree(name, self.branch)
-        self.commit(self.tree, ".gitignore", "build/\n*.log\n")
-        self.tip = self.commit(self.tree, "a.txt")
+        if not self.copy_tree(name):
+            self.tip = build_tree(self, name, self.branch)
         return self.tree
+
+    def copy_tree(self, name):
+        """The prepared worktree, when this repository is still as init_repo() left it."""
+        built = prepared(self)
+        git = os.path.join(self.root, ".git")
+        if (name, self.branch) != ("wt-alpha", "feat/alpha") or self.ref("main") != built.base \
+                or self.ref(self.branch) or os.path.exists(os.path.join(git, "worktrees")):
+            return False
+        template = os.path.join(built.folder, "repo", ".git")
+        for part in ("objects", "refs", "logs", "worktrees"):
+            shutil.copytree(os.path.join(template, part), os.path.join(git, part),
+                            copy_function=copy_new, dirs_exist_ok=True)
+        self.tree = os.path.join(self.tmp, name)
+        shutil.copytree(os.path.join(built.folder, name), self.tree)
+        # the two files that name the other end of a worktree by its full path
+        for path in (os.path.join(git, "worktrees", name, "gitdir"),
+                     os.path.join(self.tree, ".git")):
+            with open(path, encoding="utf-8") as handle:
+                text = handle.read()
+            self.write_abs(path, text.replace(built.folder, self.tmp))
+        self.tip = built.tip
+        return True
+
+    def ref(self, branch):
+        try:
+            with open(os.path.join(self.root, ".git", "refs", "heads", branch)) as handle:
+                return handle.read().strip()
+        except OSError:
+            return ""
 
     def make_item(self, iid="alpha", **fields):
         keys = {"state": "done", "worktree": self.tree, "branch": self.branch, "pr": url(70)}
@@ -157,10 +233,10 @@ class DryRunTests(CloseCase):
             "ws close alpha (dry run): " + self.q,
             "ok      alpha is done",
             "ok      no claim",
-            "ok      no other open item records the worktree or the branch",
+            "ok      no other item that is open or claimed records the worktree or the branch",
             "ok      %s is a linked worktree of this repository, on feat/alpha" % self.tree,
             "ok      the worktree has no uncommitted or untracked files",
-            "ok      every ignored file in the worktree can be rebuilt",
+            "ok      " + SORTED,
             "ok      no stash was made on feat/alpha",
             "ok      no process works in the worktree",
             "ok      PR #70 is merged, and its head %s is the tip of feat/alpha" % self.tip[:7],
@@ -782,7 +858,7 @@ class IgnoredFileTests(CloseCase):
         before, refs = self.snapshot(), self.refs()
         result = self.close(apply=True, env={"WS_GIT_HOOK": hook, "WS_GIT_HOOK_ON": "stash list"})
         self.assertEqual(result.code, 3, result.out + result.err)
-        self.assertIn("ok      every ignored file in the worktree can be rebuilt", result.out)
+        self.assertIn("ok      " + SORTED, result.out)
         self.assertIn("has 1 ignored path(s) that removing it would delete for good: late.log.",
                       result.err)
         self.assertIn("; nothing was changed", result.err)
@@ -798,7 +874,7 @@ class IgnoredFileTests(CloseCase):
         self.assertEqual(len(REBUILDABLE), 16)
         self.exclude(".DS_Store", "*.pyc", *(name + "/" for name in REBUILDABLE))
         self.put(".DS_Store", "old.pyc", *(name + "/made" for name in REBUILDABLE))
-        self.assertIn("ok      every ignored file", self.close().out)
+        self.assertIn("ok      " + SORTED, self.close().out)
         self.applied()
         self.assert_removed()
 
@@ -992,7 +1068,8 @@ class StepFailureTests(CloseCase):
         result = self.close(apply=True, env=self.hook("worktree remove", "echo x > %s" % late))
         self.assertEqual(result.code, 3, result.out + result.err)
         self.assertIn("git worktree remove failed: ", result.err)
-        self.assertIn("; nothing was changed", result.err)
+        self.assertIn("; %s is still there and git still lists it; " % self.tree, result.err)
+        self.assertNotIn("nothing was changed", result.err)
         self.assertTrue(os.path.isfile(late))
         self.assertEqual(before, self.snapshot())
         self.assert_item_open()

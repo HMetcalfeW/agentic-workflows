@@ -6,9 +6,10 @@ prints a row for its parent (the ws process under test) unless WS_FAKE_PS_NOSELF
 real ps always lists the caller and ws treats a table without it as partial.
 
 The gh stub is always first on PATH, so no test reaches the real gh. It appends its arguments to
-$WS_GH_LOG (and its working directory to $WS_GH_LOG.cwd), then prints $WS_FAKE_GH/view.json or
-list.json for `pr view` and `pr list`; it exits 1 when WS_FAKE_GH is unset. bin/ws never reads
-these variables; only the stubs do.
+$WS_GH_LOG (its working directory to $WS_GH_LOG.cwd, and the variables that could point it at
+another repository to $WS_GH_LOG.env), then prints $WS_FAKE_GH/view.json or list.json for
+`pr view` and `pr list`; for `pr list -R REPO` it prefers $WS_FAKE_GH/REPO/list.json. It exits 1
+when WS_FAKE_GH is unset. bin/ws never reads these variables; only the stubs do.
 
 The git wrapper is added by use_git_wrapper(). It appends the arguments of every git call that ws
 makes to $WS_GIT_LOG, sources $WS_GIT_HOOK first when the arguments hold $WS_GIT_HOOK_ON, and then
@@ -21,6 +22,8 @@ WS_TEST_BIN points the suite at another copy of ws, to show that a test fails on
 """
 import atexit
 import collections
+import importlib.machinery
+import importlib.util
 import json
 import os
 import shutil
@@ -29,6 +32,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WS = os.environ.get("WS_TEST_BIN") or os.path.join(REPO, "bin", "ws")
@@ -41,6 +45,9 @@ GH_STUB = """#!/bin/sh
 if [ -n "${WS_GH_LOG:-}" ]; then
   printf '%s\\n' "$*" >> "$WS_GH_LOG"
   pwd -P >> "$WS_GH_LOG.cwd"
+  printf 'GH_REPO=%s GH_FORCE_TTY=%s GIT_DIR=%s GIT_WORK_TREE=%s GIT_INDEX_FILE=%s\\n' \\
+    "${GH_REPO-unset}" "${GH_FORCE_TTY-unset}" "${GIT_DIR-unset}" "${GIT_WORK_TREE-unset}" \\
+    "${GIT_INDEX_FILE-unset}" >> "$WS_GH_LOG.env"
 fi
 [ -n "${WS_FAKE_GH:-}" ] || exit 1
 [ -n "${WS_FAKE_GH_SLEEP:-}" ] && sleep "$WS_FAKE_GH_SLEEP"
@@ -50,7 +57,12 @@ if [ -n "${WS_FAKE_GH_CODE:-}" ]; then
 fi
 case "$1 $2" in
   "pr view") cat "$WS_FAKE_GH/view.json" ;;
-  "pr list") cat "$WS_FAKE_GH/list.json" ;;
+  "pr list")
+    if [ "$3" = -R ] && [ -f "$WS_FAKE_GH/$4/list.json" ]; then
+      cat "$WS_FAKE_GH/$4/list.json"
+    else
+      cat "$WS_FAKE_GH/list.json"
+    fi ;;
   *) exit 1 ;;
 esac
 """
@@ -70,6 +82,18 @@ PS_DEFAULT = ("100   200 Tue Dec  8 12:28:33 2026 -zsh\n"
 LSOF_DEFAULT = "p1\nfcwd\nn/\n"
 GIT_ID = ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
 Result = collections.namedtuple("Result", "code out err")
+# the remote of the repository init_repo() makes; the PRs of the tests are in it
+REMOTE = "https://github.com/example/repo.git"
+
+
+def load_ws():
+    """bin/ws as a module, to call its helpers directly."""
+    loader = importlib.machinery.SourceFileLoader("ws_under_test", WS)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    with mock.patch.object(sys, "dont_write_bytecode", True):
+        loader.exec_module(module)
+    return module
 
 
 def item_text(iid, title=None, state="queued", owner="", next_step="Do the thing.", **fields):
@@ -329,6 +353,7 @@ class WsCase(unittest.TestCase):
     def init_repo(self):
         self.git("init", "-q", "-b", "main")
         self.git("commit", "-q", "--allow-empty", "-m", "init")
+        self.git("remote", "add", "origin", REMOTE)
 
     def add_real_worktree(self, name, branch):
         tree = os.path.join(self.tmp, name)

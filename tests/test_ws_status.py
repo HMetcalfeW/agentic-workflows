@@ -1,17 +1,13 @@
 """ws status: the sections, PR matching, what is left, the limits and every way gh or git can fail."""
 import datetime
 import fcntl
-import importlib.machinery
-import importlib.util
 import json
 import os
 import shutil
-import sys
 import unittest
 from unittest import mock
 
-import wsfixture
-from wsfixture import PS_DEFAULT, WsCase, item_text
+from wsfixture import PS_DEFAULT, WsCase, item_text, load_ws
 
 NEEDS = "Needs a person"
 RUNNING = "Running"
@@ -37,15 +33,6 @@ def pull(number, state="OPEN", head="", oid=OID, draft=False, title=None, base="
     return {"number": number, "state": state, "isDraft": draft, "headRefName": head,
             "headRefOid": oid, "baseRefName": base, "url": url(number),
             "title": "PR title %d" % number if title is None else title}
-
-
-def load_ws():
-    loader = importlib.machinery.SourceFileLoader("ws_status_under_test", wsfixture.WS)
-    spec = importlib.util.spec_from_loader(loader.name, loader)
-    module = importlib.util.module_from_spec(spec)
-    with mock.patch.object(sys, "dont_write_bytecode", True):
-        loader.exec_module(module)
-    return module
 
 
 def sections(text):
@@ -122,7 +109,7 @@ class SectionTests(StatusCase):
         doc = self.doc()
         for key in ("needs_person", "running", "open_prs", "not_closed", "next_ready"):
             self.assertEqual(doc[key], [], key)
-        self.assertEqual(doc["unnamed_merged"], {"worktrees": [], "branches": []})
+        self.assertEqual(doc["unnamed_merged"], {"worktrees": [], "branches": [], "unreadable": []})
         self.assertEqual(doc["counts"], {"items": 0, "queued": 0, "ready": 0, "invalid": 0})
 
     def make_one_of_each(self):
@@ -367,7 +354,8 @@ class GitTests(StatusCase):
             self.assertNotIn(absent, " ".join(rows))
         self.assertEqual(self.doc()["unnamed_merged"], {
             "worktrees": [{"path": gone, "branch": "feat/gone", "pr": 31}],
-            "branches": [{"name": "feat/gone", "pr": 31}, {"name": "feat/loose", "pr": 32}]})
+            "branches": [{"name": "feat/gone", "pr": 31}, {"name": "feat/loose", "pr": 32}],
+            "unreadable": []})
 
     def test_a_tag_named_like_a_branch_does_not_hide_the_branch(self):
         self.git("branch", "v1")
@@ -532,6 +520,90 @@ class UntrustedTextTests(StatusCase):
         self.assertIn("Wait ?[2J here", row_of(sections(out)[NEEDS][1], "alpha"))
         entry = self.doc()["open_prs"][0]
         self.assertEqual((entry["title"], entry["head"]), ("bad ?[31mtitle second ?line", "h?x"))
+
+
+class RedirectTests(StatusCase):
+    def test_git_variables_do_not_point_gh_at_another_repository(self):
+        other = os.path.join(self.tmp, "elsewhere")
+        self.text(env={"GIT_DIR": other, "GIT_WORK_TREE": other, "GIT_INDEX_FILE": other,
+                       "GH_REPO": "other/repo"})
+        with open(self.gh_log + ".env") as handle:
+            seen = handle.read().splitlines()
+        self.assertEqual(seen, ["GH_REPO=unset GH_FORCE_TTY=unset GIT_DIR=unset "
+                                "GIT_WORK_TREE=unset GIT_INDEX_FILE=unset"])
+
+    def test_a_pr_on_a_host_no_remote_is_on_reads_unknown(self):
+        foreign = "https://evil.example/example/repo/pull/8"
+        self.add_item("alpha", state="done", pr=foreign)
+        self.add_item("beta", state="done", pr=url(9))
+        self.use_gh([dict(pull(8, "MERGED"), url=foreign), pull(9, "MERGED")])
+        rows = by_id(self.doc()["not_closed"])
+        self.assertEqual(rows["alpha"]["pr"]["state"], "unknown")
+        self.assertEqual(rows["beta"]["pr"]["state"], "merged")
+        self.assertEqual([c.split()[:2] for c in self.gh_calls()], [["pr", "list"]])
+
+    def test_a_queue_path_is_printed_without_hidden_characters(self):
+        self.q = os.path.join(self.tmp, "a\u200eb", ".workstreams")
+        for sub in ("items", "claims", "archive"):
+            os.makedirs(os.path.join(self.q, sub))
+        out = self.text()
+        self.assertTrue(out.startswith("queue: %s\n" % self.q.replace("\u200e", "?")), out)
+        self.add_item("alpha", state="done")
+        closing = self.ok("close", "alpha").out
+        self.assertNotIn("\u200e", closing)
+
+
+class UnreadableItemTests(StatusCase):
+    def test_what_an_item_that_does_not_parse_records_is_not_called_unnamed(self):
+        gone = self.add_real_worktree("wt-gone", "feat/gone")
+        self.git("branch", "feat/loose")
+        head = self.git("rev-parse", "HEAD")
+        self.use_gh([pull(31, "MERGED", head="feat/gone", oid=head),
+                     pull(32, "MERGED", head="feat/loose", oid=head)])
+        for stem, record in (("by-branch", "branch: feat/gone"), ("by-tree", "worktree: " + gone),
+                             ("other", "branch: feat/else")):
+            self.write("items/%s.md" % stem, "---\nid: %s\n%s\n" % (stem, record))
+        found = self.doc()["unnamed_merged"]
+        self.assertEqual(found["worktrees"], [])
+        self.assertEqual(found["branches"], [{"name": "feat/loose", "pr": 32}])
+        self.assertEqual(found["unreadable"], ["by-branch", "by-tree"])
+        rows = sections(self.text("--all"))[NOT_CLOSED][1]
+        self.assertIn("unreadable item(s): by-branch, by-tree; what they record is left out of "
+                      "that list: ws check", rows)
+        self.assertNotIn("feat/gone", " ".join(rows))
+
+
+class MainCheckoutTests(StatusCase):
+    def test_neither_the_main_checkout_nor_the_queues_folder_is_called_unnamed(self):
+        self.git("checkout", "-q", "-b", "feat/in-main")
+        holder = self.add_real_worktree("wt-queue", "feat/holds-queue")
+        self.q = os.path.join(holder, ".workstreams")
+        for sub in ("items", "claims", "archive"):
+            os.makedirs(os.path.join(self.q, sub))
+        head = self.git("rev-parse", "HEAD")
+        self.use_gh([pull(1, "MERGED", head="feat/in-main", oid=head),
+                     pull(2, "MERGED", head="feat/holds-queue", oid=head)])
+        found = self.doc()["unnamed_merged"]
+        self.assertEqual(found["worktrees"], [])
+        self.assertEqual(len(found["branches"]), 2)
+
+
+class NoItemsFolderTests(StatusCase):
+    def refused_without_items(self):
+        for args in ((), ("--json",)):
+            result = self.status(*args)
+            self.assertEqual(result.code, 1, result.out + result.err)
+            self.assertIn("is missing, or is a symlink or not a directory", result.err)
+            self.assertEqual(result.out, "")
+
+    def test_items_missing(self):
+        os.rmdir(self.path("items"))
+        self.refused_without_items()
+
+    def test_items_a_symlink(self):
+        os.rmdir(self.path("items"))
+        os.symlink(self.tmp, self.path("items"))
+        self.refused_without_items()
 
 
 class ErrorTests(StatusCase):

@@ -297,10 +297,13 @@ control. Read these before relying on it.
   gap for flags its deny list does not name, but it prompts differently: an allow there runs under
   Claude Code's own permission modes. So `agentic.rules` allows only commands that are harmless with
   any flags (`git status`, `git add`, `git branch --show-current` and `--list`, `git worktree list`,
-  `ls`, `gh pr view/list/diff/checks`, `gh issue view`, and `ws`, which writes only inside its
+  `ls`, `gh pr view/list/diff/checks`, `gh issue view`, and `ws`, which writes inside its
   `.workstreams` queue, plus one line in `<git common dir>/info/exclude` on `ws init`, and refuses
   symlinked queue folders or files inside the queue; the queue path itself is resolved, and its
-  target must be named `.workstreams`) and has **no rule** for `fd`, `rg`, `tree`, `jq`, `git log/show/diff`, `go test/vet` and `make test/lint`. Those run sandboxed under the
+  target must be named `.workstreams`. One command reaches outside the queue: `ws close ID --apply`
+  also removes the worktree and deletes the local branch an item records, under its checks and
+  without force. `ws` runs `gh` only to read) and has **no rule** for `fd`, `rg`, `tree`, `jq`,
+  `git log/show/diff`, `go test/vet` and `make test/lint`. Those run sandboxed under the
   default approval policy, so the sandbox profile in the config block (workspace `.env` denies, read-only credential
   directories, network limited to the listed domains) applies to them. The first-argument
   forms of the dangerous flags (`fd -x`, `rg --pre`, `go test -exec`) are still forbidden. What
