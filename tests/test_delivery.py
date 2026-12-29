@@ -236,8 +236,9 @@ RULES = (
         "through the workstream skill when the repo has a queue.",
     )),
     (both("review"), "If Hunter asked for PR comments", "\n## 4. Report\n", (
-        "If Hunter asked for PR comments, post each finding as an inline comment at its "
-        "`path:line` with `gh api`, after showing the list.",
+        "If Hunter asked for PR comments in a repo Hunter owns, post each finding as an inline "
+        "comment at its `path:line` with `gh api`, after showing the list.",
+        "In any other repo, write the comments to a file in the plans folder for Hunter to post.",
         "Otherwise do not post anything.",
         "The one exception is the playbook's PR score comment in a repo Hunter owns.",
     )),
@@ -513,6 +514,7 @@ class DeliveryTests(unittest.TestCase):
             "or copying an unmerged branch locally",
             "A merge awaiting local application or verification also stays open",
             "Research, standalone reviews, and delegated work packages can meet their own acceptance criteria",
+            "A PR to a repo Hunter does not own is done when the `upstream-pr` skill says so.",
         )
         for requirement in required:
             with self.subTest(requirement=requirement):

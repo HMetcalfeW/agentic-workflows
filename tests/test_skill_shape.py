@@ -58,7 +58,9 @@ class PlansFolderTests(unittest.TestCase):
                 self.assertIn("Plans, review reports and PR body files are not part of the change.",
                               rule)
                 self.assertIn("the one the repo's `AGENTS.md` or `CLAUDE.md` names", rule)
-                self.assertIn("Do not stage them unless the repo's file says to commit them.", rule)
+                self.assertIn("Do not stage them unless the repo's file says to commit them. In a repo "
+                              "Hunter does not own, always use the default folder and never stage "
+                              "them, whatever its files say.", rule)
 
     def test_the_codex_folder_hides_itself_from_git(self):
         rule = self.rule("codex")
@@ -303,6 +305,26 @@ class UpstreamPrTests(unittest.TestCase):
                 with self.subTest(tier=tier or "claude", requirement=requirement):
                     self.assertIn(requirement, text)
 
+    def test_the_project_rules_are_all_looked_up(self):
+        for tier in TIERS:
+            with self.subTest(tier=tier or "claude"):
+                rules = prose(section(skill("upstream-pr", tier), "## 1. Read the rules"))
+                self.assertIn(
+                    "Read `CONTRIBUTING`, the PR template, and what they point to. Look in the "
+                    "root, `.github/`, `docs/` and the organization's `.github` repo. Write down "
+                    "each answer, or \"not stated\": - what a PR needs, and whether an issue must "
+                    "come first; - the commands that must pass; - sign-off (DCO) or a contributor "
+                    "license agreement (CLA); - draft or ready for review; - any rule about "
+                    "AI-assisted work. If the project asks", rules)
+
+    def test_it_says_when_the_work_is_done(self):
+        for tier in TIERS:
+            with self.subTest(tier=tier or "claude"):
+                self.assertTrue(prose(skill("upstream-pr", tier)).endswith(
+                    "The work is done when the project merges or closes the PR, or Hunter drops it. "
+                    "Until then keep its item open. It needs no numeric score, no merge into a "
+                    "`main` of ours and no local apply."))
+
     def test_ai_disclosure_goes_to_hunter(self):
         for tier in TIERS:
             with self.subTest(tier=tier or "claude"):
@@ -336,15 +358,25 @@ class WritingTests(unittest.TestCase):
                               trigger)
 
     def test_the_cold_reader_sees_only_the_text(self):
-        for tier in TIERS:
+        for tier, agent in (("", "general-purpose"), ("codex", "default")):
             with self.subTest(tier=tier or "claude"):
                 cold = prose(section(skill("writing", tier), "## 4. Cold read"))
                 self.assertEqual(cold, (
-                    "Start a fresh `reviewer` agent. Its brief holds the full text, one line naming "
-                    "the kind of reader, and these questions. No goal, history or summary. Tell it "
-                    "to open no file and to rewrite nothing. 1. In your own words, what does this "
-                    "say, and what are you asked to do? 2. Where did you get lost, read twice or "
-                    "guess? Quote the sentence. 3. What did you need that is missing?"))
+                    "Start a fresh `%s` agent, not a `reviewer`, which already knows our terms. Its "
+                    "brief holds the full text, one line naming the kind of reader, and these "
+                    "questions. No goal, history or summary. Tell it to open no file and to rewrite "
+                    "nothing. 1. In your own words, what does this say, and what are you asked to "
+                    "do? 2. Where did you get lost, read twice or guess? Quote the sentence. List "
+                    "every term the text uses without explaining it to this reader. 3. What did you "
+                    "need that is missing?" % agent))
+
+    def test_the_facts_are_checked_first(self):
+        for tier in TIERS:
+            with self.subTest(tier=tier or "claude"):
+                self.assertEqual(prose(section(skill("writing", tier), "## 3. Check the facts")), (
+                    "Check every claim, number, command and link against its source. Run the "
+                    "commands you tell the reader to run, or say they were not run. A cold reader "
+                    "tests clarity, not truth."))
 
     def test_upstream_pr_uses_it(self):
         for tier in TIERS:

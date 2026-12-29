@@ -133,6 +133,17 @@
       "replace": "Load the `playbook` skill first (`$playbook`)."
     },
     {
+      "id": "writing-cold-reader",
+      "why": "Codex's general agent is called default; its reviewer loads $playbook.",
+      "type": "literal",
+      "in": [
+        "skill:writing"
+      ],
+      "find": "a fresh `general-purpose` agent",
+      "replace": "a fresh `default` agent",
+      "count": 1
+    },
+    {
       "id": "upstream-pr-names-implement",
       "why": "Codex invokes skills by $name.",
       "type": "literal",

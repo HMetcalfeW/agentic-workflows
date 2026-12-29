@@ -55,7 +55,7 @@ commands you could not run and why.
 ## 5. Write the text
 
 The title states the user's problem in plain words. Fill every template field. Tick a box only for
-what you did. Use the `writing` skill for the title and body. Save them in the plans folder.
+what you did. Use the `writing` skill for the title and body. Save them in the plans folder (playbook section 1).
 
 ## 6. Hand it to Hunter
 
@@ -72,3 +72,6 @@ Hunter pushes, opens the PR and posts every comment, review reply and issue. Dra
 file. Do not post, react, tag a maintainer or sign anything.
 
 When a reviewer answers, repeat steps 3 to 6 for the change they asked for.
+
+The work is done when the project merges or closes the PR, or Hunter drops it. Until then keep its
+item open. It needs no numeric score, no merge into a `main` of ours and no local apply.

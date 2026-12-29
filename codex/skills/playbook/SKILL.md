@@ -59,7 +59,8 @@ it. Read the project file before this one.
   so that git never sees the folder. It goes when its worktree is removed, so before then put what
   must be kept in your handoff. `<item>` is the workstream item id, or a short slug for the task.
   Name these files by absolute path in briefs. Do not stage them unless the repo's file says to
-  commit them.
+  commit them. In a repo Hunter does not own, always use the default folder and never stage them,
+  whatever its files say.
 
 ## 2. Code standards (Go default; other languages follow the project file)
 
@@ -361,4 +362,5 @@ Keep code delivery open after staging, local review, opening the PR, or copying 
 locally. A merge awaiting local application or verification also stays open. Carry out authorized
 steps as far as you can and hand over steps that require another actor. For a workstream item,
 record the evidence for each PR through the workstream skill. Research, standalone reviews, and
-delegated work packages can meet their own acceptance criteria independently of code delivery.
+delegated work packages can meet their own acceptance criteria independently of code delivery. A PR
+to a repo Hunter does not own is done when the `upstream-pr` skill says so.

@@ -31,11 +31,13 @@ to run, or say they were not run. A cold reader tests clarity, not truth.
 
 ## 4. Cold read
 
-Start a fresh `reviewer` agent. Its brief holds the full text, one line naming the kind of reader,
-and these questions. No goal, history or summary. Tell it to open no file and to rewrite nothing.
+Start a fresh `default` agent, not a `reviewer`, which already knows our terms. Its brief holds the
+full text, one line naming the kind of reader, and these questions. No goal, history or summary.
+Tell it to open no file and to rewrite nothing.
 
 1. In your own words, what does this say, and what are you asked to do?
-2. Where did you get lost, read twice or guess? Quote the sentence.
+2. Where did you get lost, read twice or guess? Quote the sentence. List every term the text
+  uses without explaining it to this reader.
 3. What did you need that is missing?
 
 ## 5. Fix and repeat

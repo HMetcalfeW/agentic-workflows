@@ -54,7 +54,8 @@ tighten the rule, and cannot loosen the rest of it. Read the project file before
   them in the plans folder: the one the repo's `AGENTS.md` or `CLAUDE.md` names, and where it names
   none, `~/Projects/<repo>-plans/<item>/`. `<item>` is the workstream item id, or a short
   slug for the task. Name these files by absolute path in briefs. Do not stage them unless the
-  repo's file says to commit them.
+  repo's file says to commit them. In a repo Hunter does not own, always use the default folder and
+  never stage them, whatever its files say.
 
 ## 2. Code standards (Go default; other languages follow the project file)
 
@@ -327,4 +328,5 @@ Keep code delivery open after staging, local review, opening the PR, or copying 
 locally. A merge awaiting local application or verification also stays open. Carry out authorized
 steps as far as you can and hand over steps that require another actor. For a workstream item,
 record the evidence for each PR through the workstream skill. Research, standalone reviews, and
-delegated work packages can meet their own acceptance criteria independently of code delivery.
+delegated work packages can meet their own acceptance criteria independently of code delivery. A PR
+to a repo Hunter does not own is done when the `upstream-pr` skill says so.
