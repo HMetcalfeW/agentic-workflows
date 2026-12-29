@@ -207,10 +207,15 @@ prefix_rule(
     not_match = ["gh issue create"],
 )
 
-# ws is the workstream queue tool (bin/ws). It is safe with any flag: it writes only inside
-# its queue directory, whose name must be .workstreams, and refuses to write when the
-# queue's folders or the files it writes are symlinks, so a planted symlink cannot
-# redirect it. It reads no file named by a flag and runs only git, ps and lsof.
+# ws is the workstream queue tool (bin/ws). It writes only inside its queue directory, whose
+# name must be .workstreams, and refuses to write when the queue's folders or the files it
+# writes are symlinks, so a planted symlink cannot redirect it. It reads no file named by a
+# flag and runs only git, gh (pr view, pr list), ps and lsof. One command reaches outside the
+# queue: `ws close ID --apply` removes the worktree and deletes the local branch that the item
+# records, without --force, and only when the PR is merged at the branch tip and the worktree
+# is clean and unused. It refuses ignored files it does not know to be rebuildable, and a queue
+# or a git repository of its own inside an ignored folder. The repositories a package manager
+# keeps under .build/, .terraform/modules/ or node_modules/ are deleted with their folder.
 prefix_rule(
     pattern = ["ws"],
     decision = "allow",

@@ -62,16 +62,29 @@ flags that run commands or write files. The limits below list what those denies 
 
 `claude/settings.json` allows `Bash(ws)` and `Bash(ws *)`, and `codex/rules/agentic.rules` has a
 `ws` prefix rule, so sessions can run the work-queue command from the `workstream` skill without a
-prompt. That is acceptable with any arguments because `ws` bounds itself: it writes only inside its
-queue directory (plus one line in `<git common dir>/info/exclude` when `ws init` finds the queue
-from the repo), and refuses to write when the queue's folders or the files it writes are symlinks,
-so a symlink planted in a repo's queue cannot redirect its writes. That refusal covers what is
-inside the queue; the queue path itself is resolved first, so a symlinked queue folder is followed
-to its target, which must itself be named `.workstreams`.
-No flag makes it read a file, and the only programs it runs are `git`, `ps` and `lsof`. It is a copy installed by `bootstrap.sh`, so
-an edit in the clone does not change what runs unprompted until you bootstrap again. In Codex an
-allowed command runs outside the sandbox, so those bounds are the only limit there. Identity
-(`--as NAME`) is a convention between cooperating sessions, not authentication. The allow rules
+prompt. That is acceptable with any arguments because `ws` bounds itself. It writes inside its queue
+directory (plus one line in `<git common dir>/info/exclude` when `ws init` finds the queue from the
+repo), and refuses to write when the queue's folders or the files it writes are symlinks, so a
+symlink planted in a repo's queue cannot redirect its writes. That refusal covers what is inside the
+queue; the queue path itself is resolved first, so a symlinked queue folder is followed to its
+target, which must itself be named `.workstreams`.
+
+One command reaches outside the queue: `ws close ID --apply` also removes the worktree and deletes
+the local branch that the item records. It does so without force, and only when the PR is merged at
+the branch tip in a repository that a remote of the checkout names, and the worktree is clean and
+unused. It refuses ignored files it does not know to be rebuildable, and a queue or a git repository
+of its own inside an ignored folder. The exception is a repository that a package manager keeps
+under `.build/` (in a `checkouts` or `repositories` folder), `.terraform/modules/` or
+`node_modules/`: it is deleted with its folder. It repeats every check on the machine after the last
+answer from `gh`; what another process changes in the worktree in the moment between the last check
+and git's removal can still be lost.
+
+No flag makes `ws` read a file, and the only programs it runs are `git`, `gh`, `ps` and `lsof`.
+`gh` runs only to read (`pr view` and `pr list`, for `ws status` and `ws close`). It is a copy
+installed by `bootstrap.sh`, so an edit in the clone does not change what runs unprompted until you
+bootstrap again. In Codex an allowed command runs outside the sandbox, so those bounds are the only
+limit there. Identity (`--as NAME`) is a convention between cooperating sessions, not
+authentication. The allow rules
 match the command name `ws`, not a file, so any program named `ws` earlier on PATH would run without
 a prompt; `scripts/doctor.sh` (without `--skip-tools`) FAILs when `command -v ws` is not the
 installed copy at `~/.local/bin/ws`.
