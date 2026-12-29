@@ -1,10 +1,11 @@
 # agentic-workflows
 
-Claude Code skills `/implement`, `/review` and `/workstream`, plus the playbook every agent in a run
-reads. `/workstream` and the `ws` command let several sessions share one repo through a local work
-queue. The repo also holds the machine setup for running them: tools, a permission policy, global
-rules and shell helpers. The same skills and agents also run in Codex, as `$implement`, `$review`
-and `$workstream`; see [docs/codex.md](docs/codex.md).
+Claude Code skills `/implement`, `/review`, `/workstream`, `/upstream-pr` and `/writing`, plus the
+playbook every agent in a run reads. `/workstream` and the `ws` command let several sessions share
+one repo through a local work queue. The repo also holds the machine setup for running them: tools,
+a permission policy, global rules and shell helpers. The same skills and agents also run in Codex,
+as `$implement`, `$review`, `$workstream`, `$upstream-pr` and `$writing`; see
+[docs/codex.md](docs/codex.md).
 
 ## Quick start
 
@@ -31,7 +32,7 @@ hooks that strip Codex's co-author line from commits are opt-in: `./bootstrap.sh
 /implement "add a --quiet flag"
 ```
 
-In Codex the same skills are `$review`, `$implement` and `$workstream`.
+In Codex the same skills are `$review`, `$implement`, `$workstream`, `$upstream-pr` and `$writing`.
 
 ## What is in the repo
 
@@ -39,8 +40,10 @@ In Codex the same skills are `$review`, `$implement` and `$workstream`.
 |---|---|
 | `skills/playbook/` | Standards, role tiers, the brief shape, verification and handoff formats. Orchestrators load it and agents preload it. |
 | `skills/implement/` | Tracks a code change through tests, independent scoring of the complete PR diff, verified fixes, authorized merge into `main`, and verified local application. |
-| `skills/review/` | Records verified findings on a diff, PR, branch or tree in `docs/code-review.md`. For PR delivery, records an independent numeric score on the complete diff for the reviewed head. |
+| `skills/review/` | Records verified findings on a diff, PR, branch or tree in `code-review.md` in the plans folder, which is outside the change. For PR delivery, records an independent numeric score on the complete diff for the reviewed head. |
 | `skills/workstream/` | How sessions share a repo: claim an item, work in a worktree, hand over, take over a stale claim, through the `ws` command. |
+| `skills/upstream-pr/` | A contribution to a repo Hunter does not own: its rules, earlier work, small scope, its gates, and the push, PR and comments handed to Hunter. |
+| `skills/writing/` | READMEs, docs, reports and upstream text, tested on a cold reader who sees only the text. |
 | `bin/ws` | The one writer for a repo's local `.workstreams/` queue. Python 3.9+, standard library only. `bootstrap.sh` installs a copy at `~/.local/bin/ws`; tests are in `tests/`. |
 | `agents/` | `scout` and `checker` (Haiku), `builder`, `verifier` and `runner` (Sonnet), `reviewer` (Opus), `architect` (Fable). |
 | `evals/` | Behavioural tests for `/implement` and `/review`, run with `claude plugin eval`. |
@@ -76,7 +79,7 @@ instead:
 
 ```bash
 mkdir -p ~/.claude/skills ~/.claude/agents
-cp -R skills/playbook skills/implement skills/review skills/workstream ~/.claude/skills/
+cp -R skills/playbook skills/implement skills/review skills/workstream skills/upstream-pr skills/writing ~/.claude/skills/
 cp agents/*.md ~/.claude/agents/
 ```
 

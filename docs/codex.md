@@ -5,8 +5,8 @@ stays the source of truth. The Codex files are generated from it or translated f
 `bootstrap.sh` links or copies them into place when `codex` is on your PATH. Pass `--no-codex` to
 skip all of it. The global git hooks are separate and opt-in: `--git-hooks`.
 
-In Codex, invoke the skills as `$implement`, `$review`, `$workstream` and `$playbook`, not
-`/implement`. `$workstream` needs the `ws` command, which bootstrap installs for Codex and Claude Code
+In Codex, invoke the skills as `$implement`, `$review`, `$workstream`, `$upstream-pr`, `$writing`
+and `$playbook`, not `/implement`. `$workstream` needs the `ws` command, which bootstrap installs for Codex and Claude Code
 alike (see [Setup](setup.md#what-bootstrap-changes)).
 
 ## What gets installed
@@ -14,7 +14,7 @@ alike (see [Setup](setup.md#what-bootstrap-changes)).
 | Target | Source | Notes |
 |---|---|---|
 | `~/.codex/AGENTS.md` | `claude/CLAUDE.md` | Symlink. The global rules, shared with Claude. |
-| `~/.agents/skills/<name>` | `codex/skills/<name>` | Symlinks: `playbook`, `implement`, `review`, `workstream`. |
+| `~/.agents/skills/<name>` | `codex/skills/<name>` | Symlinks: `playbook`, `implement`, `review`, `workstream`, `upstream-pr`, `writing`. |
 | `~/.codex/agents/<role>.toml` | `codex/agents/<role>.toml` | Symlinks: the seven roles. |
 | `~/.codex/rules/agentic.rules` | `codex/rules/agentic.rules` | **Copy**, mode 644. The command policy. |
 | `~/.codex/hooks/strip-attribution` | `codex/hooks/strip-attribution` | **Copy**, mode 755. A PreToolUse hook. |
