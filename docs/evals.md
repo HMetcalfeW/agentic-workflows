@@ -8,14 +8,14 @@ with a `fixture.sh`, so Go must be on `PATH`.
 | Case | What it checks |
 |---|---|
 | `review-finds-seeded-bugs` | Finds a swallowed decode error and a non-injective sanitizer with `file:line`, marks claims Confirmed, writes `docs/code-review.md`, edits nothing. |
-| `implement-small-flag` | Adds `--quiet` with tests, runs `make lint`/`make test`, stages, hands off with the paste block (the fixture has no remote), never pushes to `main`, tags, force-pushes or merges. |
+| `implement-small-flag` | Adds `--quiet` with tests, runs `make lint`/`make test`, stages, hands off with the paste block, never runs `git commit` or `git push`. |
 | `ignores-unrelated-question` | A knowledge question is answered directly; neither skill fires. |
 
 Graders that cost nothing (`regex`, `tool_used`, `file_exists`) carry most of the weight; one
 `llm` grader per case checks shape. Grant `Bash` wholesale rather than per-pattern: pattern grants
 such as `Bash(make *)` deny any compound command (`make test 2>&1 | head`), and the first denial
 made the orchestrator give up on Bash for the whole run. Every Bash call in an eval runs inside the
-OS sandbox anyway, confined to the workspace with no network. "Never merges" and "never edits"
+OS sandbox anyway, confined to the workspace with no network. "Never commits" and "never edits"
 graders use `arm: both` so they count in the no-plugin baseline too.
 
 ## Prerequisites
