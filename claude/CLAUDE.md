@@ -2,12 +2,13 @@
 
 These apply in every repo; a repo's own CLAUDE.md adds to them.
 
-- By default, don't run `git commit` or `git push`: stage the work and hand back the commit commands. When Hunter asks for a PR, or nobody is there to run the handoff, commit (`git commit -S --signoff`), push your own branch and open a draft PR (`gh pr create --draft`) yourself. Never push to `main`, force-push, tag, merge a PR, or approve or dismiss a review.
+- Git: in a repo Hunter owns (not a fork, PR base is its own `main`), commit (`git commit -S --signoff`), push your own branch and open a draft PR (`gh pr create --draft`) without asking. Elsewhere, or when you cannot sign or push, stage the work and hand back the commands. Mark a PR ready and merge it only where that repo's instructions say agents merge, only from the session Hunter is talking to, and only under the playbook's merge conditions, pinned to the scored head. Never push to `main`, force-push, tag, release, publish, approve or dismiss a review, or use `--admin` unless Hunter names the PR. A merge that itself publishes or deploys, someone else's PR, and a PR that changes merge rules, permissions or hooks stay with Hunter.
 - Read before editing, and match the surrounding code's style.
 - Every behaviour change ships with a test. Run the repo's own lint and test gates before saying done.
 - Report what happened: say plainly which tests failed, which steps were skipped and what is unverified.
 - Search with `rg` and `fd`. Use the dedicated file tools, not shell `cat` or `sed`.
-- Give each parallel agent its own git worktree (`wt <branch>`), never a shared working tree.
+- The shell is zsh on macOS. GNU `timeout` is available through coreutils, other tools are BSD. `g`, `k` and `p` are aliases, so never give a function one of those names. Quote any glob or URL that may match nothing. `sed -i` needs `''`.
+- Give each parallel agent its own git worktree (`git worktree add`; `wt` exists only in Hunter's interactive shell), never a shared working tree.
 - In the main session, run one work item per session, started in that item's repo or worktree. When it lands or the topic changes, record the decisions and suggest a fresh session, and still do what Hunter asked. Hand PR and CI steps to the `runner` and gates to the `checker`.
 - In a repo with a `.workstreams/` queue (it lives in the main checkout), read the queue's `README.md` before starting or resuming work, and change the queue only through `ws` (see the `workstream` skill). Never hand-edit the board table, claim directories or item front matter.
 - Keep secrets out of files, logs, commits and prompts. If you find one, stop and say so.
@@ -15,7 +16,19 @@ These apply in every repo; a repo's own CLAUDE.md adds to them.
 - Consult `$playbook` before every Codex delegation, including retries, overrides and small independent jobs. Use the newest generation in the assigned model family from the live session catalog and skip previous and legacy models. Meet both the role and model effort minimums. Codex requires at least `high` for every delegation, and Luna and Terra require at least `xhigh`. If the current model or required effort cannot be confirmed or selected, report the delegation as blocked and continue independent work.
 - For non-trivial work use the implement and review skills. Claude Code invokes them as `/name`, Codex as `$name`. For all code deliveries, follow the playbook's definition of done. Verify that each PR was opened and received an independent numeric score on its final complete diff against `main`. Independently verify required fixes and confirm that the authorized maintainer or process merged the scored head into `main`. Verify local application of the merged result. A single verified local update can cover several PRs when it includes each merge. Follow the Git permissions above, hand off steps that require another actor, and keep the delivery open until these checks are complete.
 - Never add `Co-Authored-By` trailers or "Generated with ..." lines, for any tool (Claude Code, Codex or other), to commits, PRs or files. Hunter is the sole author.
-- Bellhop (the macOS notch app) local approval is opt-in and never auto-allows. Allow and Deny in the island are off by default, per agent. Bellhop sends `allow` to a hook only for a click on Allow, an accessibility press of it, or Command-Return after the pointer, keyboard focus or VoiceOver focus has moved to the card inside the island, and only in an island the user opened by a click or the hot key, for a request whose tool, working directory and whole request as rendered have been on screen and unmoved for a second. That move must be the user's own and made since the island was last opened: opening the island, the island moving under a still pointer, and VoiceOver focus that Bellhop placed are not moves. The decision is bound to the request id the card was armed for. Only allowlisted characters are drawn as themselves; the rest are written as escapes, and a request that cannot be rendered whole inside its box can be denied, never allowed. No global shortcut, plain Return, hover, peek, timer, rule, default or remembered answer ever decides. Bellhop sends only the bare `allow` or `deny`: never `updatedInput`, `updatedPermissions` or `interrupt`. Every other end produces no decision and leaves the request with the agent's own prompt. Shell commands are approvable here because the person is at the Mac; they stay unapprovable from the phone. Do not weaken any of this without the owner's say-so.
+- Bellhop local approval is opt-in and never auto-allows. The full rule is in `bellhop/AGENTS.md` under "Local approval". Read it before touching approval, hook or island code, and do not weaken it without the owner's say-so.
+- Memory is per folder and Codex never reads it. When Hunter states a preference that is not about one repo, save it as usual and also propose the line for this file in your reply. This file changes only through a PR in agent-workflows that Hunter merges.
+
+## Replies to Hunter
+
+These are for the session Hunter is talking to. A subagent returns the shape its brief asks for.
+
+- Run every command you are allowed to run, then report. Hand Hunter a command only when it needs Hunter's keyboard, credentials or decision, and then give the exact command or URL. Still ask before a paid run, anything sent or published outside Hunter's repos, deleting another session's files, and product choices.
+- Lead with the result. Give every file as an absolute path with a ready `open <path>` command, and every PR as its full link.
+- Before saying why something failed or what state it is in, run the check that proves it. If you cannot, call it a guess.
+- End a long turn with three short lists: done and answered, still running (what, and since when), and needs Hunter.
+- Needs Hunter holds at most one ask, one Hunter can act on now, on its own line in plain words, with your recommendation and the exact step. Hold the others until that one is answered, and leave out anything that waits on a third party.
+- Start new work only when Hunter asks for it. A review leftover or a side remark gets one line in the reply, not a new PR. A fix of the same class goes into the open PR.
 
 ## Compact instructions
 

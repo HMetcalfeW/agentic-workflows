@@ -1,4 +1,5 @@
-"""Context budget rules, the runner role, compaction windows and compact instructions."""
+"""Context budget rules, the runner role, compaction windows, global rules and plugins."""
+import json
 import re
 import shutil
 import subprocess
@@ -137,6 +138,17 @@ class ContextBudgetPlaybookTests(unittest.TestCase):
                 self.assertEqual(cells[-1], "edit files, resolve conflicts, merge a PR, "
                                             "mark one ready, approve")
 
+    def test_both_playbooks_stop_only_own_processes_and_report_a_safety_stop(self):
+        for tier in ("", "codex"):
+            with self.subTest(tier=tier or "claude"):
+                rules = prose(section(playbook(tier), "## 1. Non-negotiables"))
+                self.assertIn("**Processes.** Stop only processes you started, by task or "
+                              "process id.", rules)
+                escalation = prose(section(playbook(tier), "### Escalation"))
+                self.assertIn("When a safety check stops a request or an agent, tell Hunter what "
+                              "stopped and what is left, continue only unaffected work, and never "
+                              "reword or reroute to get past it.", escalation)
+
     def test_attempts_count_per_package(self):
         for tier in ("", "codex"):
             with self.subTest(tier=tier or "claude"):
@@ -238,9 +250,12 @@ class RunnerTests(unittest.TestCase):
                             "order, and nothing else.")
 
     def test_runner_delivers_only_when_the_playbook_git_rule_allows_it(self):
-        self.assert_carries("Commit, push or open a pull request only when the brief says "
-                            "Hunter authorised it, or that the playbook's unattended rule "
-                            "applies: nobody is there to run the paste block.")
+        self.assert_carries("Commit, push or open a pull request only when the brief says the "
+                            "playbook's Git rule allows it in this repo, or that Hunter "
+                            "authorised it.")
+        for relative in RUNNER_FILES:
+            with self.subTest(file=relative):
+                self.assertNotIn("unattended rule", prose(read(relative)))
 
     def test_runner_description_limits_merging_to_pull_requests(self):
         description = ("Never edits files, resolves conflicts, merges a PR, marks one ready or "
@@ -390,6 +405,92 @@ class CodexDocsTests(unittest.TestCase):
         self.assertIn("`scout`, `checker`, `verifier`, `reviewer` and `runner` can write", found[0])
         self.assertIn("The `runner` reports its own `git status --short` in its STATE line.",
                       found[0])
+
+
+class GlobalRulesTests(unittest.TestCase):
+    def test_replies_section_comes_before_compact_instructions_and_names_its_reader(self):
+        rules = read("claude/CLAUDE.md")
+        headings = re.findall(r"(?m)^## .+$", rules)
+        self.assertEqual(headings, ["## Replies to Hunter", "## Compact instructions"])
+        replies = prose(section(rules, "## Replies to Hunter"))
+        for rule in ("A subagent returns the shape its brief asks for.",
+                     "Run every command you are allowed to run, then report.",
+                     "Still ask before a paid run",
+                     "Needs Hunter holds at most one ask",
+                     "Start new work only when Hunter asks for it."):
+            with self.subTest(rule=rule):
+                self.assertIn(rule, replies)
+
+    def test_git_rule_contributes_without_asking_and_merges_by_opt_in(self):
+        rules = prose(read("claude/CLAUDE.md"))
+        for rule in ("in a repo Hunter owns (not a fork, PR base is its own `main`)",
+                     "Elsewhere, or when you cannot sign or push, stage the work",
+                     "merge it only where that repo's instructions say agents merge, only from "
+                     "the session Hunter is talking to",
+                     "pinned to the scored head",
+                     "use `--admin` unless Hunter names the PR"):
+            with self.subTest(rule=rule):
+                self.assertIn(rule, rules)
+        self.assertNotIn("By default, don't run `git commit` or `git push`", rules)
+
+    def test_shell_worktree_and_memory_lines(self):
+        rules = prose(read("claude/CLAUDE.md"))
+        for rule in ("GNU `timeout` is available through coreutils, other tools are BSD.",
+                     "`git worktree add`; `wt` exists only in Hunter's interactive shell",
+                     "This file changes only through a PR in agent-workflows that Hunter merges."):
+            with self.subTest(rule=rule):
+                self.assertIn(rule, rules)
+        self.assertNotIn("(`wt <branch>`)", rules)
+
+    def test_bellhop_approval_keeps_its_limit_and_points_at_the_full_rule(self):
+        rules = prose(read("claude/CLAUDE.md"))
+        self.assertIn("Bellhop local approval is opt-in and never auto-allows. The full rule is in "
+                      "`bellhop/AGENTS.md` under \"Local approval\".", rules)
+        self.assertIn("do not weaken it without the owner's say-so", rules)
+        self.assertNotIn("Command-Return", rules)
+
+
+def merge_settings(user):
+    """Run bootstrap.sh's own merge_settings on the repo settings and a user's settings."""
+    body = re.search(r"(?ms)^merge_settings\(\).*?^}$", read("bootstrap.sh")).group(0)
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp) / "user.json"
+        path.write_text(json.dumps(user), encoding="utf-8")
+        result = subprocess.run(
+            ["bash", "-c", body + '\nmerge_settings "$1" "$2" /dev/null', "bash",
+             str(ROOT / "claude/settings.json"), str(path)],
+            capture_output=True, text=True, check=True)
+    return json.loads(result.stdout)["enabledPlugins"]
+
+
+class PluginAndToolTests(unittest.TestCase):
+    OFF = ("feature-dev", "code-review", "pr-review-toolkit", "code-simplifier", "hookify",
+           "claude-md-management", "typescript-lsp")
+    ON = ("security-guidance", "gopls-lsp", "pyright-lsp")
+
+    def test_repo_settings_say_which_plugins_are_off_and_on(self):
+        plugins = json.loads(read("claude/settings.json"))["enabledPlugins"]
+        expected = {"%s@claude-plugins-official" % name: name in self.ON
+                    for name in self.OFF + self.ON}
+        self.assertEqual(plugins, expected)
+
+    @unittest.skipUnless(shutil.which("bash") and shutil.which("jq"), "needs bash and jq")
+    def test_bootstrap_merge_keeps_plugins_off_and_keeps_the_users_choice(self):
+        key = "feature-dev@claude-plugins-official"
+        for label, user, expected in (
+            ("fresh machine", {}, False),
+            ("already off", {"enabledPlugins": {key: False}}, False),
+            ("turned on by hand or by an earlier bootstrap", {"enabledPlugins": {key: True}},
+             True),
+        ):
+            with self.subTest(label):
+                self.assertIs(merge_settings(user)[key], expected)
+
+    def test_brewfile_installs_timeout_and_pdftotext(self):
+        formulae = re.findall(r'(?m)^brew "([^"]+)"', read("Brewfile"))
+        for formula in ("coreutils", "poppler"):
+            with self.subTest(formula=formula):
+                self.assertEqual(formulae.count(formula), 1)
 
 
 class CompactInstructionTests(unittest.TestCase):
