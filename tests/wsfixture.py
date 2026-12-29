@@ -1,14 +1,19 @@
 """Shared fixtures for the ws tests: a temp queue, stub ps and lsof, and a CLI runner.
 
-The stubs print the contents of the file named by WS_FAKE_PS or WS_FAKE_LSOF and exit 1 with no
-output when the variable is unset, which is the "could not tell" case. The ps stub also prints a
-row for its parent (the ws process under test) unless WS_FAKE_PS_NOSELF is set, because a real ps
-always lists the caller and ws treats a table without it as partial. bin/ws never reads these
-variables; only the stubs do.
+The ps and lsof stubs print the contents of the file named by WS_FAKE_PS or WS_FAKE_LSOF and exit
+1 with no output when the variable is unset, which is the "could not tell" case. The ps stub also
+prints a row for its parent (the ws process under test) unless WS_FAKE_PS_NOSELF is set, because a
+real ps always lists the caller and ws treats a table without it as partial.
+
+The gh stub is always first on PATH, so no test reaches the real gh. It appends its arguments to
+$WS_GH_LOG (and its working directory to $WS_GH_LOG.cwd), then prints $WS_FAKE_GH/view.json or
+list.json for `pr view` and `pr list`; it exits 1 when WS_FAKE_GH is unset. bin/ws never reads
+these variables; only the stubs do.
 
 WS_TEST_BIN points the suite at another copy of ws, to show that a test fails on the old code.
 """
 import collections
+import json
 import os
 import shutil
 import subprocess
@@ -24,6 +29,23 @@ PS_STUB = ('#!/bin/sh\n[ -n "${WS_FAKE_PS:-}" ] || exit 1\ncat "$WS_FAKE_PS"\n'
            '[ -n "${WS_FAKE_PS_NOSELF:-}" ] && exit 0\n'
            'grep -q "[^[:space:]]" "$WS_FAKE_PS" && echo "$PPID 100 Tue Dec  8 12:30:00 2026 python3 ws"\n'
            'exit 0\n')
+GH_STUB = """#!/bin/sh
+if [ -n "${WS_GH_LOG:-}" ]; then
+  printf '%s\\n' "$*" >> "$WS_GH_LOG"
+  pwd -P >> "$WS_GH_LOG.cwd"
+fi
+[ -n "${WS_FAKE_GH:-}" ] || exit 1
+[ -n "${WS_FAKE_GH_SLEEP:-}" ] && sleep "$WS_FAKE_GH_SLEEP"
+if [ -n "${WS_FAKE_GH_CODE:-}" ]; then
+  cat "$WS_FAKE_GH/stderr" >&2
+  exit "$WS_FAKE_GH_CODE"
+fi
+case "$1 $2" in
+  "pr view") cat "$WS_FAKE_GH/view.json" ;;
+  "pr list") cat "$WS_FAKE_GH/list.json" ;;
+  *) exit 1 ;;
+esac
+"""
 # 100 (zsh) is a child of 200 (claude); tests set WS_PARENT_PID=100.
 PS_DEFAULT = ("100   200 Tue Dec  8 12:28:33 2026 -zsh\n"
               "200     1 Tue Dec  8 12:28:32 2026 claude\n")
@@ -59,17 +81,24 @@ class WsCase(unittest.TestCase):
         os.makedirs(self.home)
         self.stubs = os.path.join(self.tmp, "stubs")
         os.makedirs(self.stubs)
-        for name, var in (("ps", "WS_FAKE_PS"), ("lsof", "WS_FAKE_LSOF")):
-            path = os.path.join(self.stubs, name)
-            with open(path, "w") as handle:
-                handle.write(PS_STUB if name == "ps" else STUB % (var, var))
-            os.chmod(path, 0o755)
+        self.write_stub("ps", PS_STUB)
+        self.write_stub("lsof", STUB % ("WS_FAKE_LSOF", "WS_FAKE_LSOF"))
         self.ps_file = os.path.join(self.tmp, "ps.txt")
         self.lsof_file = os.path.join(self.tmp, "lsof.txt")
         self.use_ps(PS_DEFAULT)
         self.use_lsof(LSOF_DEFAULT)
+        self.write_stub("gh", GH_STUB)
+        self.gh_dir = os.path.join(self.tmp, "gh")
+        self.gh_log = os.path.join(self.tmp, "gh.log")
+        self._gh = {}
         if self.auto_board:
             self.assertEqual(self.ws("board").code, 0)
+
+    def write_stub(self, name, script):
+        path = os.path.join(self.stubs, name)
+        with open(path, "w") as handle:
+            handle.write(script)
+        os.chmod(path, 0o755)
 
     # -- probes
 
@@ -83,15 +112,50 @@ class WsCase(unittest.TestCase):
         if text is not None:
             self.write_abs(self.lsof_file, text)
 
+    # -- gh
+
+    def use_gh(self, prs=None, view=None, code=0, stderr="", sleep=None, output=None):
+        """What the gh stub answers. output replaces the whole `pr list` text."""
+        text = json.dumps(prs or []) if output is None else output
+        self.write_abs(os.path.join(self.gh_dir, "list.json"), text)
+        self.write_abs(os.path.join(self.gh_dir, "view.json"), json.dumps(view or {}))
+        self.write_abs(os.path.join(self.gh_dir, "stderr"), stderr)
+        self._gh = {"WS_FAKE_GH": self.gh_dir}
+        if code:
+            self._gh["WS_FAKE_GH_CODE"] = str(code)
+        if sleep is not None:
+            self._gh["WS_FAKE_GH_SLEEP"] = str(sleep)
+
+    def gh_calls(self):
+        if not os.path.exists(self.gh_log):
+            return []
+        with open(self.gh_log) as handle:
+            return handle.read().splitlines()
+
+    def no_gh_path(self):
+        """A whole PATH without gh: the ps and lsof stubs, git, and what the stubs run."""
+        folder = os.path.join(self.tmp, "no-gh")
+        os.makedirs(folder, exist_ok=True)
+        for name in ("ps", "lsof"):
+            shutil.copy2(os.path.join(self.stubs, name), os.path.join(folder, name))
+        for name in ("git", "cat", "grep"):
+            link = os.path.join(folder, name)
+            if not os.path.lexists(link):
+                os.symlink(shutil.which(name), link)
+        return folder
+
     # -- running ws
 
     def env(self, extra=None):
         env = dict(os.environ)
-        for name in ("WS_QUEUE", "WS_AGENT", "CLAUDECODE", "CODEX_SANDBOX", "WS_LOCK_TIMEOUT"):
+        for name in ("WS_QUEUE", "WS_AGENT", "CLAUDECODE", "CODEX_SANDBOX", "WS_LOCK_TIMEOUT",
+                     "WS_GH_TIMEOUT", "WS_FAKE_GH", "WS_FAKE_GH_CODE", "WS_FAKE_GH_SLEEP"):
             env.pop(name, None)
         env.update({"HOME": self.home, "GIT_CONFIG_GLOBAL": os.devnull,
                     "GIT_CONFIG_SYSTEM": os.devnull, "WS_PARENT_PID": "100",
-                    "PATH": self.stubs + os.pathsep + os.environ.get("PATH", "")})
+                    "PATH": self.stubs + os.pathsep + os.environ.get("PATH", ""),
+                    "WS_GH_LOG": self.gh_log})
+        env.update(self._gh)
         env.pop("WS_FAKE_PS", None)
         env.pop("WS_FAKE_LSOF", None)
         env.pop("WS_FAKE_PS_NOSELF", None)
@@ -202,6 +266,15 @@ class WsCase(unittest.TestCase):
         for fname in ("HEAD", "index"):
             self.write_abs(os.path.join(tree, ".git", fname), "x\n")
             self.age(os.path.join(tree, ".git", fname), minutes)
+        return tree
+
+    def init_repo(self):
+        self.git("init", "-q", "-b", "main")
+        self.git("commit", "-q", "--allow-empty", "-m", "init")
+
+    def add_real_worktree(self, name, branch):
+        tree = os.path.join(self.tmp, name)
+        self.git("worktree", "add", "-q", "-b", branch, tree)
         return tree
 
     def snapshot(self):

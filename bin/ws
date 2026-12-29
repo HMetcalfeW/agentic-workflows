@@ -36,6 +36,10 @@ PARKED = ("staged", "merged")
 FINISHED = ("installed", "verified", "done")
 STATES = OPEN_STATES + ACTIVE + PARKED + FINISHED
 LANDED = ("merged", "installed", "verified", "done")
+PR_LIMIT = 200
+PR_FIELDS = "number,title,state,isDraft,headRefName,headRefOid,baseRefName,url"
+SECTION_LIMIT = 10
+READY_LIMIT = 5
 BOARD_ORDER = ("claimed", "building", "review", "fixing", "ci", "staged", "merged", "blocked",
                "queued", "installed", "verified", "done")
 BEGIN = "<!-- ws:board:begin - generated from items/ by ws; change items with ws, not this table -->"
@@ -923,7 +927,7 @@ def cut_cell(text):
     return head.rstrip() + " …"
 
 
-def next_cell(item):
+def next_paragraph(item):
     text = item.next_text()
     if not text:
         return ""
@@ -932,7 +936,11 @@ def next_cell(item):
         if not line.strip():
             break
         para.append(line)
-    return cut_cell(" ".join(" ".join(para).split()))
+    return " ".join(" ".join(para).split())
+
+
+def next_cell(item):
+    return cut_cell(next_paragraph(item))
 
 
 def cell(text):
@@ -1194,6 +1202,155 @@ def held_message(ctx, claim, iid):
     if verdict.kind == "STALE":
         text += "; take it over with `ws takeover %s`" % iid
     return text, verdict
+
+
+# ---------------------------------------------------------------- git and gh
+#
+# Both return an Answer, where exactly one of data and reason is None. Neither raises for anything
+# the tool does: a failure is a reason to print, and the caller decides what it blocks.
+
+Answer = collections.namedtuple("Answer", "data reason")
+Worktree = collections.namedtuple("Worktree", "path head branch bare locked prunable")
+PrRef = collections.namedtuple("PrRef", "number repo url")
+Pr = collections.namedtuple("Pr", "number url title state head head_oid base")
+
+# newline and carriage return are left to one_line and flat
+CONTROL_RE = re.compile("[\x00-\x09\x0b\x0c\x0e-\x1f\x7f-\x9f"
+                        "\u2028\u2029\u202a-\u202e\u2066-\u2069]")
+PR_NUMBER = r"([1-9][0-9]{0,9})"
+PR_SHORT_RE = re.compile("#?" + PR_NUMBER)
+PR_URL_RE = re.compile(r"https://([A-Za-z0-9][A-Za-z0-9.-]*)/([A-Za-z0-9_.-]+)"
+                       r"/([A-Za-z0-9_.-]+)/pull/" + PR_NUMBER + "/?")
+OID_RE = re.compile(r"[0-9a-f]{40}")
+GH_NOT_JSON = "gh returned something that is not JSON"
+
+
+def scrub(text):
+    """Text from a file or another tool as one line with no control characters."""
+    return CONTROL_RE.sub("?", one_line(str(text)))
+
+
+def plain(text, limit=SHOWN_LIMIT):
+    return flat(scrub(text), limit)
+
+
+def first_line(raw):
+    lines = raw.decode("utf-8", "replace").strip().splitlines()
+    return plain(lines[0]) if lines else "no message"
+
+
+def git_answer(argv, cwd):
+    done = run_git(argv, cwd)
+    if done is None:
+        return Answer(None, "git could not be run")
+    if done.returncode != 0:
+        return Answer(None, "git failed: " + first_line(done.stderr))
+    return Answer(done.stdout.decode("utf-8", "surrogateescape"), None)
+
+
+def parse_worktree_list(text):
+    """The entries of `git worktree list --porcelain`; git lists the main working tree first."""
+    found = []
+    for block in re.split(r"\n\n+", text.strip("\n")):
+        fields = dict(line.partition(" ")[::2] for line in block.split("\n"))
+        if "worktree" not in fields:
+            continue
+        ref = fields.get("branch", "")
+        branch = ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else None
+        found.append(Worktree(fields["worktree"], fields.get("HEAD", ""), branch, "bare" in fields,
+                              "locked" in fields, "prunable" in fields))
+    return found
+
+
+def list_worktrees(main):
+    got = git_answer(["worktree", "list", "--porcelain"], main)
+    return got if got.reason else Answer(parse_worktree_list(got.data), None)
+
+
+def list_branches(main):
+    """{local branch name: commit id}."""
+    # lstrip, not short: short turns into heads/NAME when a tag has the same name
+    got = git_answer(["for-each-ref", "--format=%(refname:lstrip=2)%00%(objectname)", "refs/heads"],
+                     main)
+    if got.reason:
+        return got
+    return Answer(dict(line.split("\0", 1) for line in got.data.split("\n") if "\0" in line), None)
+
+
+def gh_timeout():
+    raw = os.environ.get("WS_GH_TIMEOUT", "8")
+    try:
+        seconds = float(raw)
+    except ValueError:
+        seconds = 0.0
+    if not 0 < seconds < float("inf"):
+        die(2, "invalid WS_GH_TIMEOUT %r" % raw)
+    return min(seconds, 3600.0)
+
+
+def run_gh(argv, cwd, expect=list):
+    """Runs gh in cwd; data is the parsed JSON, which must be an instance of expect."""
+    seconds = gh_timeout()
+    env = dict(os.environ, GH_PROMPT_DISABLED="1", NO_COLOR="1", CLICOLOR_FORCE="0")
+    # either one would change the repository asked or colour the JSON
+    env.pop("GH_REPO", None)
+    env.pop("GH_FORCE_TTY", None)
+    try:
+        done = subprocess.run(["gh"] + argv, cwd=cwd, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=seconds,
+                              env=env)
+    except subprocess.TimeoutExpired:
+        return Answer(None, "gh did not answer within %g s" % seconds)
+    except FileNotFoundError:
+        return Answer(None, "gh is not installed")
+    except (OSError, subprocess.SubprocessError) as exc:
+        return Answer(None, "gh failed: " + plain(exc))
+    if done.returncode != 0:
+        return Answer(None, "gh failed: " + first_line(done.stderr))
+    try:
+        data = json.loads(done.stdout.decode("utf-8", "replace"))
+    except (ValueError, RecursionError):
+        data = None
+    return Answer(data, None) if isinstance(data, expect) else Answer(None, GH_NOT_JSON)
+
+
+def parse_pr_ref(text):
+    """A PR given as N, #N or its URL; None for anything else. repo and url are None without a URL.
+
+    repo (host/owner/name) and url are rebuilt from the match, so they are safe as arguments.
+    """
+    text = (text or "").strip()
+    match = PR_SHORT_RE.fullmatch(text)
+    if match:
+        return PrRef(int(match.group(1)), None, None)
+    match = PR_URL_RE.fullmatch(text)
+    if not match:
+        return None
+    repo = "%s/%s/%s" % match.groups()[:3]
+    return PrRef(int(match.group(4)), repo, "https://%s/pull/%s" % (repo, match.group(4)))
+
+
+def parse_pr(entry):
+    """One PR object from gh, or None when it is not one. state: open, draft, merged, closed."""
+    if not isinstance(entry, dict):
+        return None
+    number, raw = entry.get("number"), entry.get("state")
+    if type(number) is not int or number < 1 or not isinstance(raw, str):
+        return None
+    state = raw.lower() if raw in ("OPEN", "MERGED", "CLOSED") else "unknown"
+    if state == "open" and entry.get("isDraft") is True:
+        state = "draft"
+    text = {k: scrub(entry.get(k) or "") for k in
+            ("url", "title", "headRefName", "headRefOid", "baseRefName")}
+    ref = parse_pr_ref(text["url"])
+    oid = text["headRefOid"] if OID_RE.fullmatch(text["headRefOid"]) else ""
+    return Pr(number, (ref.url if ref else None) or "", text["title"], state, text["headRefName"],
+              oid, text["baseRefName"])
+
+
+def same_pr(ref, pr):
+    """A URL must match as a URL, so the same number in another repository is not this PR."""
+    return ref.url.lower() == pr.url.lower() if ref.url else ref.number == pr.number
 
 
 # ---------------------------------------------------------------- mutation framework
@@ -1722,7 +1879,8 @@ def ready_key(item):
     return field_rank(item, "priority"), field_rank(item, "size")
 
 
-def act_ready(ctx):
+def ready_items(ctx):
+    """(queued items with no claim whose dependencies landed, in work order; notes)."""
     ready, notes = [], []
     for item in sorted_items(ctx):
         if not item.parsed or item.state() != "queued" or item.stem in ctx.claims:
@@ -1734,7 +1892,12 @@ def act_ready(ctx):
         if not blockers:
             ready.append(item)
     # sorted is stable, so items alike in priority and size keep the board order
-    rows = ["%s  %s" % (it.stem, it.get("title")) for it in sorted(ready, key=ready_key)]
+    return sorted(ready, key=ready_key), notes
+
+
+def act_ready(ctx):
+    ready, notes = ready_items(ctx)
+    rows = ["%s  %s" % (it.stem, it.get("title")) for it in ready]
     ctx.out.extend(rows or ["nothing ready"])
     ctx.out.extend(notes)
 
@@ -1974,6 +2137,276 @@ def act_check(ctx):
     else:
         ctx.out.append("Queue consistent: %d items, %d claims" % (
             len(ctx.items), len(ctx.claims) + len(ctx.badclaims)))
+
+
+# ---------------------------------------------------------------- status
+
+def fetch_prs(main):
+    """The newest PRs of the main checkout's repository, from one gh call."""
+    got = run_gh(["pr", "list", "--state", "all", "--limit", str(PR_LIMIT), "--json", PR_FIELDS],
+                 main)
+    if got.reason:
+        return got
+    prs = [parse_pr(entry) for entry in got.data]
+    return Answer(None, GH_NOT_JSON) if None in prs else Answer(prs, None)
+
+
+def held_seconds(claim):
+    """Age of a ws claim; None for a hand-made one, whose time is free text."""
+    if not claim.doc:
+        return None
+    try:
+        when = datetime.datetime.fromisoformat(str(claim.doc.get("claimed_at"))).timestamp()
+    except (ValueError, OverflowError, OSError):
+        return None
+    return max(int(time.time() - when), 0)
+
+
+def claim_row(ctx, item):
+    claim = ctx.claims.get(item.stem)
+    if claim is None:
+        return None
+    verdict = liveness(ctx, claim, item)
+    return {"holder": claim.holder, "tool": claim.tool(), "verdict": verdict.kind,
+            "held_seconds": held_seconds(claim),
+            "idle_seconds": None if verdict.idle is None else max(int(verdict.idle), 0)}
+
+
+def item_pr(item, prs):
+    text = item.get("pr")
+    if not text:
+        return None
+    ref = parse_pr_ref(text)
+    found = next((p for p in prs or [] if same_pr(ref, p)), None) if ref else None
+    return {"ref": text, "number": ref.number if ref else None,
+            "state": found.state if found else "unknown"}
+
+
+def item_row(ctx, item, prs):
+    return {"id": item.stem, "title": item.get("title"), "state": item.state(),
+            "priority": field_value(item, "priority"), "size": field_value(item, "size"),
+            "owner": item.get("owner"), "updated": item.get("updated"),
+            "next": item.next_text() or "", "branch": item.get("branch"),
+            "worktree": item.get("worktree"), "pr": item_pr(item, prs),
+            "claim": claim_row(ctx, item)}
+
+
+def stalled_why(row):
+    claim = row["claim"]
+    if claim is None:
+        return "%s, no claim" % row["state"]
+    return "%s, claim STALE (idle %s): ws takeover %s" % (
+        row["state"], fmt_idle(claim["idle_seconds"]), row["id"])
+
+
+def left_over(ctx, item, branches):
+    """What a not-closed item still has on this machine; None means git could not tell."""
+    if branches is None:
+        return {"worktree": None, "branch": None}
+    return {"worktree": bool(worktree_dirs(ctx.q, item)), "branch": item.get("branch") in branches}
+
+
+def sort_items(ctx, doc, prs, branches):
+    """Puts every item that is not queued into its one section, and counts the rest."""
+    needs = []
+    for item in sorted_items(ctx):
+        state = item.state() if item.parsed else None
+        if state not in STATES:
+            doc["counts"]["invalid"] += 1
+            continue
+        if state == "queued":
+            doc["counts"]["queued"] += 1
+            continue
+        row = item_row(ctx, item, prs)
+        if state in ("blocked", "staged"):
+            why = next_paragraph(item) or item.get("title")
+            needs.append((ready_key(item), dict(row, reason=state, why=why)))
+        elif state in LANDED:
+            doc["not_closed"].append(dict(row, left=left_over(ctx, item, branches)))
+        elif row["claim"] is None or row["claim"]["verdict"] == "STALE":
+            needs.append((ready_key(item), dict(row, reason="stalled", why=stalled_why(row))))
+        else:
+            doc["running"].append(row)
+    order = ("blocked", "staged", "stalled")
+    needs.sort(key=lambda pair: (pair[0], order.index(pair[1]["reason"])))
+    doc["needs_person"] = [row for _, row in needs]
+
+
+def open_pr_rows(ctx, prs):
+    items = [ctx.items[i] for i in sorted(ctx.items) if ctx.items[i].parsed]
+    refs = {it.stem: parse_pr_ref(it.get("pr")) for it in items}
+    rows = []
+    for pr in sorted(prs, key=lambda p: p.number, reverse=True):
+        if pr.state not in ("open", "draft"):
+            continue
+        named = [i for i, ref in refs.items() if ref and same_pr(ref, pr)]
+        if not named:
+            named = [it.stem for it in items if pr.head and it.get("branch") == pr.head]
+        rows.append({"number": pr.number, "url": pr.url, "title": pr.title,
+                     "draft": pr.state == "draft", "head": pr.head, "base": pr.base,
+                     "items": named})
+    return rows
+
+
+def unnamed_merged(ctx, prs, worktrees, branches):
+    """Linked worktrees and local branches proven merged (same name and commit) and unrecorded."""
+    merged = {(p.head, p.head_oid): p.number for p in prs
+              if p.state == "merged" and p.head and p.head_oid}
+    named = set(it.get("branch") for it in ctx.items.values())
+    taken = set(fold(t) for it in ctx.items.values() for t in worktree_dirs(ctx.q, it))
+    taken.add(fold(ctx.q.main))
+    trees = [{"path": t.path, "branch": t.branch, "pr": merged[(t.branch, t.head)]}
+             for t in worktrees[1:]
+             if (t.branch, t.head) in merged and t.branch not in named
+             and fold(os.path.realpath(t.path)) not in taken]
+    local = [{"name": name, "pr": merged[(name, oid)]} for name, oid in sorted(branches.items())
+             if (name, oid) in merged and name not in named]
+    return {"worktrees": trees, "branches": local}
+
+
+def status_doc(ctx, prs, worktrees, branches):
+    git_reason = worktrees.reason or branches.reason
+    doc = {"v": 1, "queue": ctx.q.path,
+           "prs": {"known": prs.reason is None, "reason": prs.reason or "", "limit": PR_LIMIT},
+           "git": {"known": git_reason is None, "reason": git_reason or ""},
+           "needs_person": [], "running": [], "not_closed": [], "open_prs": None,
+           "unnamed_merged": None,
+           "counts": {"items": len(ctx.items), "queued": 0, "ready": 0, "invalid": 0}}
+    sort_items(ctx, doc, prs.data, None if git_reason else branches.data)
+    doc["next_ready"] = [item_row(ctx, it, prs.data) for it in ready_items(ctx)[0]]
+    doc["counts"]["ready"] = len(doc["next_ready"])
+    if prs.reason is None:
+        doc["open_prs"] = open_pr_rows(ctx, prs.data)
+        if git_reason is None:
+            doc["unnamed_merged"] = unnamed_merged(ctx, prs.data, worktrees.data, branches.data)
+    return doc
+
+
+def columns(rows):
+    """Rows of equally many cells as indented lines, each column padded to its widest cell."""
+    widths = [max(len(cell) for cell in column) for column in zip(*rows)]
+    return ["  " + "  ".join(c.ljust(w) for c, w in zip(row, widths)).rstrip() for row in rows]
+
+
+def heading(name, total, shown):
+    if shown < total:
+        return "%s (%d, showing %d; --all for the rest)" % (name, total, shown)
+    return "%s (%d)" % (name, total)
+
+
+def pr_note(pr):
+    if pr is None:
+        return ""
+    name = "#%d" % pr["number"] if pr["number"] else plain(pr["ref"], 40)
+    return "PR %s %s" % (name, pr["state"])
+
+
+def with_pr(text, row):
+    return "  ".join(part for part in (text, pr_note(row["pr"])) if part)
+
+
+def left_text(left):
+    if left["worktree"] is None:
+        return "left: ?"
+    return "left: " + (", ".join(k for k in ("worktree", "branch") if left[k]) or "nothing")
+
+
+def needs_cells(row):
+    return [row["id"], row["reason"], row["priority"] or "-", plain(row["owner"] or "-"),
+            with_pr(plain(cut_cell(row["why"]), CELL_LIMIT + 2), row)]
+
+
+def running_cells(row, claim):
+    seen = row["claim"]
+    if seen["held_seconds"] is None:
+        held = "since " + plain(claim.since())
+    else:
+        held = "held " + fmt_idle(seen["held_seconds"])
+    return [row["id"], row["state"], "%s (%s)" % (plain(seen["holder"]), plain(seen["tool"])),
+            seen["verdict"].lower(), held, "idle " + fmt_idle(seen["idle_seconds"]),
+            pr_note(row["pr"])]
+
+
+def open_pr_cells(pr):
+    return ["#%d" % pr["number"], "draft" if pr["draft"] else "open", plain(pr["head"]),
+            ", ".join(pr["items"]) or "-", plain(pr["title"])]
+
+
+def not_closed_cells(row):
+    return [row["id"], row["state"], pr_note(row["pr"]) or "no PR recorded", left_text(row["left"])]
+
+
+def ready_cells(row):
+    return [row["id"], row["priority"] or "-", row["size"] or "-",
+            with_pr(plain(row["title"]), row)]
+
+
+def section_lines(name, rows, cells, show_all):
+    shown = rows if show_all else rows[:SECTION_LIMIT]
+    return [heading(name, len(rows), len(shown))] + columns([cells(row) for row in shown])
+
+
+def unnamed_lines(found, show_all):
+    if not found or not (found["worktrees"] or found["branches"]):
+        return []
+    out = ["  also merged, named by no open item: %d worktree(s), %d branch(es)" % (
+        len(found["worktrees"]), len(found["branches"]))]
+    if show_all:
+        out.extend("    worktree %s  %s  PR #%d" % (
+            plain(t["path"], CELL_LIMIT), plain(t["branch"]), t["pr"]) for t in found["worktrees"])
+        out.extend("    branch %s  PR #%d" % (plain(b["name"]), b["pr"]) for b in found["branches"])
+    return out
+
+
+def header_lines(doc, worktrees, branches):
+    if doc["prs"]["known"]:
+        prs = "%d open, from the newest %d (gh)" % (len(doc["open_prs"]), PR_LIMIT)
+    else:
+        prs = "unknown (%s)" % doc["prs"]["reason"]
+    if doc["git"]["known"]:
+        git = "%d worktrees, %d local branches" % (len(worktrees.data), len(branches.data))
+    else:
+        git = "unknown (%s)" % doc["git"]["reason"]
+    return ["queue: %s" % doc["queue"], "PRs: " + prs, "git: " + git, ""]
+
+
+def status_lines(ctx, doc, worktrees, branches):
+    show_all = ctx.args.all
+    out = header_lines(doc, worktrees, branches)
+    out += section_lines("Needs a person", doc["needs_person"], needs_cells, show_all)
+    out += section_lines("Running", doc["running"],
+                         lambda row: running_cells(row, ctx.claims[row["id"]]), show_all)
+    if doc["open_prs"] is None:
+        out.append("Open PRs: unknown (%s)" % doc["prs"]["reason"])
+    else:
+        out += section_lines("Open PRs", doc["open_prs"], open_pr_cells, show_all)
+    out += section_lines("Merged or finished, not closed", doc["not_closed"], not_closed_cells,
+                         show_all)
+    out += unnamed_lines(doc["unnamed_merged"], show_all)
+    ready = doc["next_ready"] if show_all else doc["next_ready"][:READY_LIMIT]
+    queued = doc["counts"]["queued"]
+    count = "%d of %d queued" % (len(ready), queued) if queued else "0"
+    out.append("Next ready (%s)" % count)
+    out += columns([ready_cells(row) for row in ready])
+    if doc["counts"]["invalid"]:
+        out.append("%d item(s) do not parse or have an unknown state: ws check"
+                   % doc["counts"]["invalid"])
+    return out
+
+
+def cmd_status(args):
+    queue = open_queue(args)
+    # asked before the lock is taken, so that no other ws waits on the network
+    prs = fetch_prs(queue.main)
+    worktrees, branches = list_worktrees(queue.main), list_branches(queue.main)
+
+    def action(ctx):
+        doc = status_doc(ctx, prs, worktrees, branches)
+        if ctx.args.json:
+            ctx.out.append(json.dumps(doc, indent=2, sort_keys=True))
+        else:
+            ctx.out.extend(status_lines(ctx, doc, worktrees, branches))
+    return run_read(args, action)
 
 
 # ---------------------------------------------------------------- init, where
@@ -2541,6 +2974,13 @@ def setup_ids(p):
     p.add_argument("ids", nargs="+", metavar="ID")
 
 
+def setup_status(p):
+    p.add_argument("--json", action="store_true", help="print one JSON object with every row")
+    p.add_argument("--all", action="store_true",
+                   help="print every row; by default a section shows at most %d (next ready: %d)"
+                   % (SECTION_LIMIT, READY_LIMIT))
+
+
 def setup_adopt(p):
     p.add_argument("--apply", action="store_true", help="write; without it, only report")
     p.add_argument("--prefer", choices=("item", "board"), help="resolve every disagreement")
@@ -2580,6 +3020,8 @@ COMMANDS = [
             write_cmd(act_handover)),
     Command("release", "give up a claim", setup_force, write_cmd(act_release)),
     Command("takeover", "take over a stale claim", setup_force, write_cmd(act_takeover)),
+    Command("status", "say where the queue stands: who is needed, what runs, open PRs, what is not "
+            "closed, what is next (read-only)", setup_status, cmd_status),
     Command("ready", "list queued items whose dependencies have landed", None,
             read_cmd(act_ready)),
     Command("list", "list items", setup_list, read_cmd(act_list)),
