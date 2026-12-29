@@ -16,7 +16,7 @@ board together. A claim stays live while its session shows activity and goes sta
 
 ## 0. Before you start
 
-- If `ws` is not found, stop and tell the owner to run `./bootstrap.sh` in the agent-workflows
+- If `ws` is not found, stop and tell the owner to run `./bootstrap.sh` in the agentic-workflows
   clone. Do not recreate the queue by hand.
 - Run `ws where`. It prints the queue folder from any worktree. Read `README.md` in that folder for
   repo policy on states, merge and install responsibilities, and any additional checks. Follow
@@ -90,7 +90,7 @@ Every change is one command, so it cannot half apply:
 ```
 ws state alpha review -m "PR opened" --next "Get an independent score on the full PR diff" --as claude-a
 ws log alpha "CI green on the second run" --as claude-a
-ws next alpha "Ask the authorized maintainer to merge once the final head passes review and CI" --as claude-a
+ws next alpha "After review and CI pass on the final head, merge, or ask where agents do not merge" --as claude-a
 ws set alpha pr="https://github.com/OWNER/REPO/pull/70" --as claude-a
 ws heartbeat --as claude-a
 ```

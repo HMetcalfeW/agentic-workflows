@@ -318,7 +318,7 @@ control. Read these before relying on it.
   its STATE line.
 - Named agents can pin their model and effort. Use the [role routing](#role-routing) override
   procedure for escalations.
-- The ten Claude plugins in `claude/settings.json` and the `evals/` suite have no Codex equivalent.
+- The Claude plugins in `claude/settings.json` and the `evals/` suite have no Codex equivalent.
 
 The full list with examples is the header of `codex/rules/agentic.rules`. The Claude side is in
 [permissions.md](permissions.md).

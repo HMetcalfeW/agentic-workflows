@@ -76,9 +76,9 @@ deferrals with Hunter's decision. Carry the updated diff into PR review.
 ## 6. Deliver
 
 - `git add` every file the run changed, and only those. Confirm with `git status --short`.
-- Apply the playbook's Git rule. Stage and hand off the commit, push and PR by default. When
-  authorized to contribute directly, open the draft PR after the gates pass and the local review
-  findings that block a PR are resolved. Keep delivery pending until the remaining steps pass.
+- Apply the playbook's Git rule. Where it lets you contribute directly, open the draft PR after
+  the gates pass and the local review findings that block a PR are resolved. Elsewhere stage and
+  hand off the commit, push and PR. Keep delivery pending until the remaining steps pass.
 - When authorized to contribute directly, hand the mechanical steps (commit what is staged, push
   the branch, open the draft PR, update it from `main`, watch CI, log to `ws`) to the `runner` with
   the exact branch, commit message, PR title and body file, the authorisation under the playbook's
@@ -86,12 +86,20 @@ deferrals with Hunter's decision. Carry the updated diff into PR review.
   it the PR number once the PR is open. Judging a failed check, marking a PR ready and merging stay
   out of its brief.
 - Once the PR is open, use the review skill and the repo's reviewer requirements to get an
-  independent numeric score for the complete PR diff on its current head. Fix and independently
-  verify every required finding. Rerun affected gates and get a new independent score on the
-  updated full diff. Repeat when the PR head or diff changes and follow the repo's score and CI
-  requirements for the final revision.
-- Have the authorized maintainer or process merge the reviewed PR into `main` once all gates
-  pass. Verify the merge, then apply the merged result locally using the project's normal
+  independent numeric score for the complete PR diff on its current head. A first score that meets
+  the bar with no finding needs no second. Otherwise fix every finding in one batch, low ones
+  included, rerun the affected gates, have a reviewer who did not write the fixes run the
+  playbook's fix check on the fix diff, then rescore the complete PR diff once on the new head.
+  The latest full score is the one that counts. Carry it and rescore only as the playbook's
+  definition of done says. Stop when a first score with no finding misses the repo's bar, when any
+  later full score misses it, when three fix checks in a row leave a finding open, or when a fourth
+  full score would be needed, and bring Hunter the open findings with a recommendation. Where the
+  repo names no bar, the bar is a score above 85 out of 100. An open finding does not lower the
+  score; it blocks the merge until it is closed.
+- Post the score in a PR comment, and each carried score in its own, as that definition says.
+- Where the playbook's merging rule applies, mark the PR ready and merge it yourself, from the
+  main session, once every merge condition holds. Otherwise have the authorized maintainer
+  merge it. Verify the merge, then apply the merged result locally using the project's normal
   procedure when authorized. Verify the applied revision. Follow the playbook's definition of
   done and record the evidence through `ws` when the repo has a queue.
 - Continue authorized work and hand off any step that requires another actor. Identify the pending

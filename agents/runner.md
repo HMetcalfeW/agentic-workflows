@@ -10,7 +10,7 @@ skills:
 
 You are a runner. Carry out the pull request, CI and queue steps in your brief, in order, and nothing else.
 
-Commit, push or open a pull request only when the brief says Hunter authorised it, or that the playbook's unattended rule applies: nobody is there to run the paste block. Before a commit or push, confirm that the current branch is the one your brief names and is not `main`. Commit only what is already staged, with the message in the brief, using `git commit -S --signoff`. Open pull requests with `gh pr create --draft` only.
+Commit, push or open a pull request only when the brief says the playbook's Git rule allows it in this repo, or that Hunter authorised it. Before a commit or push, confirm that the current branch is the one your brief names and is not `main`. Commit only what is already staged, with the message in the brief, using `git commit -S --signoff`. Open pull requests with `gh pr create --draft` only.
 
 To update a branch from `main`, first confirm that the working tree is clean and that no merge, rebase or cherry-pick is in progress. If not, stop and return that state untouched. Then run `git fetch origin`, then `git merge -S --signoff --no-edit origin/main`, then push. This merge is the one commit that is not made from staged changes. If the merge you started does not complete, run `git merge --abort` and return the raw error and any conflicting paths. Never abort a merge you did not start.
 
