@@ -81,8 +81,52 @@ class IgnoredFolderTests(HookCase):
     def test_a_repository_elsewhere_in_those_tools_folders_refuses(self):
         self.make()
         self.exclude(".build/")
-        self.put(".build/repositories/pkg/.git/HEAD")
-        self.held(".build/repositories/pkg/.git (a git repository of its own)")
+        for name in (".build/other/pkg/.git", "build/checkouts/pkg/.git",
+                     "build/repositories/pkg/.git"):
+            with self.subTest(path=name):
+                self.put(name + "/HEAD")
+                self.held("%s (a git repository of its own)" % name)
+                shutil.rmtree(os.path.join(self.tree, name.split("/")[0]))
+
+    def test_swiftpm_clones_anywhere_below_its_build_folder_pass(self):
+        self.make()
+        self.exclude(".build/")
+        self.put(".build/release-verification/checkouts/Sparkle/.git/HEAD",
+                 ".build/index-build/checkouts/Sparkle/.git",
+                 ".build/a/b/repositories/pkg/.git/HEAD")
+        self.applied()
+        self.assert_removed()
+
+    def bare(self, name):
+        self.git("init", "-q", "--bare", os.path.join(self.tree, name))
+
+    def test_a_bare_repository_inside_build_output(self):
+        self.make()
+        for name in ("build", "build/mirror", "build/a/b/mirror.git"):
+            with self.subTest(path=name):
+                self.bare(name)
+                self.held("%s (a git repository of its own)" % name)
+                self.assertTrue(os.path.isfile(os.path.join(self.tree, name, "HEAD")))
+                shutil.rmtree(os.path.join(self.tree, "build"))
+
+    def test_bare_repositories_a_package_manager_keeps_pass(self):
+        self.make()
+        self.exclude(".build/", ".terraform/", "node_modules/")
+        self.bare(".build/repositories/Sparkle-1a2b")
+        self.bare(".terraform/modules/vpc")
+        self.bare("node_modules/dep/mirror")
+        self.assertIn("ok      " + SORTED, self.close().out)
+        self.applied()
+        self.assert_removed()
+
+    def test_a_folder_that_only_looks_like_a_repository_passes(self):
+        self.make()
+        self.put("build/only-head/HEAD", "build/no-refs/HEAD", "build/no-refs/objects/o",
+                 "build/no-objects/HEAD", "build/no-objects/refs/r", "build/files/HEAD",
+                 "build/files/objects", "build/files/refs", "build/no-head/objects/o",
+                 "build/no-head/refs/r")
+        self.applied()
+        self.assert_removed()
 
     def test_a_queue_inside_a_package_folder_still_refuses(self):
         self.make()

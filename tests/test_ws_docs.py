@@ -26,6 +26,18 @@ class BoundsPageTests(unittest.TestCase):
         self.assertIn("the only programs it runs are `git`, `gh`, `ps` and `lsof`", text)
         self.assertIn("`gh` runs only to read", text)
 
+    def test_the_clones_that_are_deleted_are_named(self):
+        for path, start, end in (
+                ("docs/permissions.md", "## The `ws` command", "\n## "),
+                ("skills/workstream/SKILL.md", "Then close the item.", "\n## "),
+                ("skills/workstream/SKILL.md", "- `ws` bounds itself", "Do not work around"),
+                ("codex/rules/agentic.rules", "# ws is the workstream queue tool", "prefix_rule(")):
+            with self.subTest(page=path, part=start):
+                text = between(path, start, end).replace(" # ", " ").replace("`", "")
+                for words in ("package manager keeps", ".build/", ".terraform/modules/",
+                              "node_modules/", "deleted with"):
+                    self.assertIn(words, text)
+
     def test_codex(self):
         text = between("docs/codex.md", "`gh issue view`, and `ws`", "**no rule**")
         self.assert_says(text)

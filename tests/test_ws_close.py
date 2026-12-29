@@ -22,7 +22,7 @@ REMOVE = EXACT + "-c status.showUntrackedFiles=normal worktree remove "
 DELETE = "update-ref --no-deref -d "
 ZERO = "0" * 40
 SORTED = ("the ignored files are .DS_Store, .pyc or in folders named as build output, which hold "
-          "no queue and no repository outside package checkouts")
+          "no queue and no git repository outside the places package managers clone into")
 
 
 def url(number, repo="example/repo"):

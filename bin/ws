@@ -52,8 +52,6 @@ BRANCH_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*")
 # variables that would point git at another repository than the folder ws runs it in
 GIT_REDIRECTS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
                  "GIT_OBJECT_DIRECTORY", "GIT_NAMESPACE")
-# .git folders under these were put there by a package manager
-PACKAGE_CHECKOUTS = ((".build", "checkouts"), (".terraform", "modules"), ("node_modules",))
 # set on each git call that decides what a removal loses: a repository's own settings could
 # otherwise have git report an edited file as unchanged
 EXACT_STATUS = ["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
@@ -2254,25 +2252,22 @@ def claim_row(ctx, item):
             "idle_seconds": None if verdict.idle is None else max(int(verdict.idle), 0)}
 
 
-def item_pr(item, prs, hosts):
+def item_pr(item, prs):
     text = item.get("pr")
     if not text:
         return None
     ref = parse_pr_ref(text)
-    found = None
-    # a URL on a host that no remote is on proves nothing about this repository
-    if ref and (ref.repo is None or ref.repo.split("/")[0].lower() in hosts):
-        found = next((p for p in prs or [] if same_pr(ref, p)), None)
+    found = next((p for p in prs or [] if same_pr(ref, p)), None) if ref else None
     return {"ref": text, "number": ref.number if ref else None,
             "state": found.state if found else "unknown"}
 
 
-def item_row(ctx, item, prs, hosts):
+def item_row(ctx, item, prs):
     return {"id": item.stem, "title": item.get("title"), "state": item.state(),
             "priority": field_value(item, "priority"), "size": field_value(item, "size"),
             "owner": item.get("owner"), "updated": item.get("updated"),
             "next": item.next_text() or "", "branch": item.get("branch"),
-            "worktree": item.get("worktree"), "pr": item_pr(item, prs, hosts),
+            "worktree": item.get("worktree"), "pr": item_pr(item, prs),
             "claim": claim_row(ctx, item)}
 
 
@@ -2291,7 +2286,7 @@ def left_over(ctx, item, branches):
     return {"worktree": bool(worktree_dirs(ctx.q, item)), "branch": item.get("branch") in branches}
 
 
-def sort_items(ctx, doc, prs, hosts, branches):
+def sort_items(ctx, doc, prs, branches):
     """Puts every item that is not queued into its one section, and counts the rest."""
     needs = []
     for item in sorted_items(ctx):
@@ -2302,7 +2297,7 @@ def sort_items(ctx, doc, prs, hosts, branches):
         if state == "queued":
             doc["counts"]["queued"] += 1
             continue
-        row = item_row(ctx, item, prs, hosts)
+        row = item_row(ctx, item, prs)
         if state in ("blocked", "staged"):
             why = next_paragraph(item) or item.get("title")
             needs.append((ready_key(item), dict(row, reason=state, why=why)))
@@ -2369,7 +2364,7 @@ def unnamed_merged(ctx, prs, worktrees, branches):
             "unreadable": unreadable}
 
 
-def status_doc(ctx, prs, hosts, worktrees, branches):
+def status_doc(ctx, prs, worktrees, branches):
     git_reason = worktrees.reason or branches.reason
     doc = {"v": 1, "queue": ctx.q.path,
            "prs": {"known": prs.reason is None, "reason": prs.reason or "", "limit": PR_LIMIT},
@@ -2377,8 +2372,8 @@ def status_doc(ctx, prs, hosts, worktrees, branches):
            "needs_person": [], "running": [], "not_closed": [], "open_prs": None,
            "unnamed_merged": None,
            "counts": {"items": len(ctx.items), "queued": 0, "ready": 0, "invalid": 0}}
-    sort_items(ctx, doc, prs.data, hosts, None if git_reason else branches.data)
-    doc["next_ready"] = [item_row(ctx, it, prs.data, hosts) for it in ready_items(ctx)[0]]
+    sort_items(ctx, doc, prs.data, None if git_reason else branches.data)
+    doc["next_ready"] = [item_row(ctx, it, prs.data) for it in ready_items(ctx)[0]]
     doc["counts"]["ready"] = len(doc["next_ready"])
     if prs.reason is None:
         doc["open_prs"] = open_pr_rows(ctx, prs.data)
@@ -2513,14 +2508,18 @@ def cmd_status(args):
     # asked before the lock is taken, so that no other ws waits on the network
     prs = fetch_prs(queue.main)
     worktrees, branches = list_worktrees(queue.main), list_branches(queue.main)
-    hosts = {r.repo.split("/")[0] for r in list_remotes(queue.main).data or [] if r.repo}
 
     def action(ctx):
         # without the items every section would read (0), which would not be true
         if not is_real_dir(ctx.q.p("items")):
             die(1, "items/ in %s is missing, or is a symlink or not a directory, so ws status "
                    "cannot list anything; see `ws check`" % visible(ctx.q.path))
-        doc = status_doc(ctx, prs, hosts, worktrees, branches)
+        # a claims/ read as empty would show live work as unclaimed, and an archive/ read as
+        # empty would hold back work that is ready
+        if ctx.baddirs:
+            die(1, "%s/ in %s is a symlink or not a directory, so ws status cannot tell what it "
+                   "holds; see `ws check`" % (ctx.baddirs[0], visible(ctx.q.path)))
+        doc = status_doc(ctx, prs, worktrees, branches)
         if ctx.args.json:
             ctx.out.append(json.dumps(doc, indent=2, sort_keys=True))
         else:
@@ -2621,9 +2620,20 @@ def worktree_status(tree):
 
 
 def package_checkout(parts):
-    """True when a path, given as its parts, lies under a folder a package manager clones into."""
-    return any(tuple(parts[start:start + len(folders)]) == folders for folders in PACKAGE_CHECKOUTS
-               for start in range(len(parts) - len(folders)))
+    """True when the path with these parts lies where a package manager keeps its clones."""
+    above = parts[:-1]
+    if "node_modules" in above or (".terraform", "modules") in zip(above, above[1:]):
+        return True
+    if ".build" not in above:
+        return False
+    below = above[above.index(".build") + 1:]
+    return "checkouts" in below or "repositories" in below
+
+
+def bare_repository(entries):
+    """True when a folder's entries are those of a repository that has no .git of its own."""
+    folders = {e.name for e in entries if e.name in ("objects", "refs") and e.is_dir()}
+    return len(folders) == 2 and any(e.name == "HEAD" for e in entries)
 
 
 def held_in(tree, root):
@@ -2636,14 +2646,17 @@ def held_in(tree, root):
         folder = todo.pop()
         try:
             with os.scandir(os.path.join(tree, folder)) as found:
-                for entry in sorted(found, key=lambda e: e.name):
-                    path, name = folder + "/" + entry.name, entry.name.lower()
-                    if name == ".workstreams":
-                        return path, "a work queue"
-                    if name == ".git" and not package_checkout(path.split("/")):
-                        return path, "a git repository of its own"
-                    if entry.is_dir(follow_symlinks=False):
-                        todo.append(path)
+                entries = sorted(found, key=lambda e: e.name)
+            if bare_repository(entries) and not package_checkout(folder.split("/")):
+                return folder, "a git repository of its own"
+            for entry in entries:
+                path, name = folder + "/" + entry.name, entry.name.lower()
+                if name == ".workstreams":
+                    return path, "a work queue"
+                if name == ".git" and not package_checkout(path.split("/")):
+                    return path, "a git repository of its own"
+                if entry.is_dir(follow_symlinks=False):
+                    todo.append(path)
         except OSError as exc:
             return folder, "could not be checked: %s" % (exc.strerror or "error")
     return None
@@ -2942,7 +2955,8 @@ class Close(object):
             self.refuse(held_text(self.tree, held))
         if not unknown and not held:
             self.ok("the ignored files are .DS_Store, .pyc or in folders named as build output, "
-                    "which hold no queue and no repository outside package checkouts")
+                    "which hold no queue and no git repository outside the places package "
+                    "managers clone into")
 
     def check_processes(self):
         cwds = self.ctx.probes.cwds()

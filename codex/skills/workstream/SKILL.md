@@ -147,9 +147,11 @@ ws close alpha --apply --as claude-a
   the worktree has no changes, untracked files or stashes, it holds no ignored file that `ws` does
   not know to be rebuildable (a local config file or saved notes would be deleted for good), no
   ignored folder holds a queue or a git repository of its own, no process works in it, no open PR
-  is stacked on the branch, and no other item that is open or claimed records them. The PR must be
-  in a repository that a remote of the main checkout names. Otherwise it changes nothing and prints
-  every reason.
+  is stacked on the branch, and no other item that is open or claimed records them. A repository
+  that a package manager keeps under `.build/` (in a `checkouts` or `repositories` folder),
+  `.terraform/modules/` or `node_modules/` does not count, and is deleted with its folder. The PR
+  must be in a repository that a remote of the main checkout names. Otherwise it changes nothing and
+  prints every reason.
 - Do what a refusal says, then run it again. Never reach for `git worktree remove --force` or
   `git branch -D` instead. If a reason cannot be cleared, leave the worktree and tell the owner.
 - Run it from the main checkout, not from inside the worktree it removes. A second run after a
@@ -196,4 +198,6 @@ ws takeover alpha --force --reason "owner confirmed the session is closed" --as 
   (`pr view` and `pr list`), `ps` and `lsof`. The one exception is `ws close --apply`, which also
   removes the one worktree and deletes the one local branch its item records, after the checks
   above; it refuses a worktree that holds ignored files it does not know to be rebuildable, or a
-  queue or a repository inside an ignored folder. Do not work around a refusal by editing files.
+  queue or a repository inside an ignored folder. The repositories a package manager keeps under
+  `.build/`, `.terraform/modules/` or `node_modules/` are the exception, and are deleted with their
+  folder. Do not work around a refusal by editing files.

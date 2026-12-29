@@ -532,15 +532,18 @@ class RedirectTests(StatusCase):
         self.assertEqual(seen, ["GH_REPO=unset GH_FORCE_TTY=unset GIT_DIR=unset "
                                 "GIT_WORK_TREE=unset GIT_INDEX_FILE=unset"])
 
-    def test_a_pr_on_a_host_no_remote_is_on_reads_unknown(self):
-        foreign = "https://evil.example/example/repo/pull/8"
-        self.add_item("alpha", state="done", pr=foreign)
-        self.add_item("beta", state="done", pr=url(9))
-        self.use_gh([dict(pull(8, "MERGED"), url=foreign), pull(9, "MERGED")])
-        rows = by_id(self.doc()["not_closed"])
-        self.assertEqual(rows["alpha"]["pr"]["state"], "unknown")
-        self.assertEqual(rows["beta"]["pr"]["state"], "merged")
-        self.assertEqual([c.split()[:2] for c in self.gh_calls()], [["pr", "list"]])
+    def test_a_remote_ws_cannot_read_a_host_from_does_not_hide_a_pr(self):
+        self.add_item("alpha", state="done", pr=url(8))
+        self.add_item("beta", state="done", pr="https://evil.example/example/repo/pull/8")
+        self.use_gh([pull(8, "MERGED")])
+        for remote in ("work:example/repo.git", "http://github.com/example/repo.git"):
+            with self.subTest(remote=remote):
+                self.git("remote", "set-url", "origin", remote)
+                text, doc = self.both()
+                rows = by_id(doc["not_closed"])
+                self.assertEqual(rows["alpha"]["pr"]["state"], "merged")
+                self.assertEqual(rows["beta"]["pr"]["state"], "unknown")
+                self.assertIn("PR #8 merged", row_of(text[NOT_CLOSED][1], "alpha"))
 
     def test_a_queue_path_is_printed_without_hidden_characters(self):
         self.q = os.path.join(self.tmp, "a\u200eb", ".workstreams")
@@ -604,6 +607,29 @@ class NoItemsFolderTests(StatusCase):
         os.rmdir(self.path("items"))
         os.symlink(self.tmp, self.path("items"))
         self.refused_without_items()
+
+    def test_claims_or_archive_that_is_not_a_folder(self):
+        self.add_item("alpha", state="review")
+        for sub in ("claims", "archive"):
+            for kind in ("symlink", "file"):
+                with self.subTest(folder=sub, kind=kind):
+                    os.rmdir(self.path(sub))
+                    if kind == "symlink":
+                        os.symlink(self.tmp, self.path(sub))
+                    else:
+                        self.write(sub, "x")
+                    result = self.status()
+                    self.assertEqual(result.code, 1, result.out + result.err)
+                    self.assertIn("%s/ in %s is a symlink or not a directory" % (sub, self.q),
+                                  result.err)
+                    self.assertEqual(result.out, "")
+                    os.remove(self.path(sub))
+                    os.mkdir(self.path(sub))
+
+    def test_claims_or_archive_not_made_yet_is_empty(self):
+        os.rmdir(self.path("claims"))
+        os.rmdir(self.path("archive"))
+        self.assertIn("\n%s (0)\n" % RUNNING, self.text())
 
 
 class ErrorTests(StatusCase):

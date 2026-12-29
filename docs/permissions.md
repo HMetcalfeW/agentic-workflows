@@ -73,7 +73,9 @@ One command reaches outside the queue: `ws close ID --apply` also removes the wo
 the local branch that the item records. It does so without force, and only when the PR is merged at
 the branch tip in a repository that a remote of the checkout names, and the worktree is clean and
 unused. It refuses ignored files it does not know to be rebuildable, and a queue or a git repository
-of its own inside an ignored folder.
+of its own inside an ignored folder. The exception is a repository that a package manager keeps
+under `.build/` (in a `checkouts` or `repositories` folder), `.terraform/modules/` or
+`node_modules/`: it is deleted with its folder.
 
 No flag makes `ws` read a file, and the only programs it runs are `git`, `gh`, `ps` and `lsof`.
 `gh` runs only to read (`pr view` and `pr list`, for `ws status` and `ws close`). It is a copy
