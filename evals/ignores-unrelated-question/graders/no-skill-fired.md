@@ -1,7 +1,7 @@
 ---
 type: tool_used
 tool: Skill
-input_match: '"skill"\s*:\s*"(?:[\w-]+:)?(implement|review)"'
+input_match: '"skill"\s*:\s*"(?:[\w-]+:)?(implement|review|upstream-pr|writing)"'
 min: 0
 max: 0
 arm: both

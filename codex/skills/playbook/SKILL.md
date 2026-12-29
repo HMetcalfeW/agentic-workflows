@@ -50,6 +50,13 @@ file before this one.
 - **Processes.** Stop only processes you started, by task or process id.
 - **Scratch.** Nothing temporary enters the tree: no debug output, no sample manifests, no reports.
   Temporary files go in a temp directory outside the repo (`mktemp -d`).
+- **Plans and reports.** Plans, review reports and PR body files are not part of the change. Write
+  them in the plans folder: the one the repo's `AGENTS.md` or `CLAUDE.md` names, and where it names
+  none, or one outside the workspace, `.workstreams/artifacts/<item>/` inside the workspace, because
+  the Codex sandbox writes only there. That folder goes when its worktree is removed, so before then
+  put what must be kept in your handoff. `<item>` is the workstream item id, or a short slug for the
+  task. Name these files by absolute path in briefs. Do not stage them unless the repo's file says
+  to commit them.
 
 ## 2. Code standards (Go default; other languages follow the project file)
 
@@ -258,9 +265,13 @@ Verifier and reviewer, per finding:
 ID · one-line title · Severity (high/medium/low)
 Location: path:line
 Status: Confirmed (how) | Refuted (why) | Plausible
+Seen: New | Known (where) | Fixed (where) | Intended (where)
 Evidence: one to three sentences
 Direction: one sentence on what a fix involves; do not implement
 ```
+
+Check `Seen:` against the repo's docs, its issues and earlier findings. New means you searched all
+three; name any you could not search.
 
 ## 5. Handoff format
 

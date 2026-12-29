@@ -171,7 +171,7 @@ class CodexRoleTests(unittest.TestCase):
         planning = re.search(r"(?ms)^## 2\. Architecture and planning\b.*?(?=^## 3\.)", implement)
         self.assertIsNotNone(planning)
         text = " ".join(planning.group().split())
-        self.assertIn("The `architect` writes `docs/plans/<slug>.md`", text)
+        self.assertIn("The `architect` writes `plan.md` in the plans folder", text)
         self.assertNotIn("`default`", text)
         playbook = " ".join(skill(ROOT, "playbook").split())
         self.assertIn("for standalone core design or research in a fresh `default` agent", playbook)

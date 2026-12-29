@@ -34,6 +34,15 @@
       "parts": ["body"]
     },
     {
+      "id": "playbook-plans-folder",
+      "why": "The Codex sandbox writes only inside the workspace, so the default folder must be there.",
+      "type": "literal",
+      "in": ["skill:playbook"],
+      "find": "where it names\n  none, `~/Projects/<repo>-plans/<item>/`. `<item>` is",
+      "replace": "where it names\n  none, or one outside the workspace, `.workstreams/artifacts/<item>/` inside the workspace, because\n  the Codex sandbox writes only there. That folder goes when its worktree is removed, so before then\n  put what must be kept in your handoff. `<item>` is",
+      "count": 1
+    },
+    {
       "id": "playbook-model-versions",
       "why": "The version line names Claude models; Codex resolves its own from the live catalog. The routing permission applies to both.",
       "type": "literal",
@@ -106,6 +115,30 @@
       "in": ["skill:implement"],
       "find": "Load the `playbook` skill first;",
       "replace": "Load the `playbook` skill first (`$playbook`);"
+    },
+    {
+      "id": "implement-load-upstream-pr",
+      "why": "Codex invokes a skill explicitly as $name.",
+      "type": "literal",
+      "in": ["skill:implement"],
+      "find": "load the `upstream-pr` skill",
+      "replace": "load the `upstream-pr` skill (`$upstream-pr`)"
+    },
+    {
+      "id": "upstream-pr-load-playbook",
+      "why": "Codex invokes a skill explicitly as $name.",
+      "type": "literal",
+      "in": ["skill:upstream-pr"],
+      "find": "Load the `playbook` skill first.",
+      "replace": "Load the `playbook` skill first (`$playbook`)."
+    },
+    {
+      "id": "upstream-pr-load-writing",
+      "why": "Codex invokes a skill explicitly as $name.",
+      "type": "literal",
+      "in": ["skill:upstream-pr"],
+      "find": "the `writing` skill",
+      "replace": "the `writing` skill (`$writing`)"
     },
     {
       "id": "implement-agent-names",
@@ -323,7 +356,7 @@
       "why": "Codex has no /name form for skills; guards future edits, matches nothing today.",
       "type": "regex",
       "in": ["skill:*", "agent:*"],
-      "find": "(?<![\\w./<>$-])/(playbook|implement|review)\\b(?![/.\\w-])",
+      "find": "(?<![\\w./<>$-])/(playbook|implement|review|upstream-pr|writing)\\b(?![/.\\w-])",
       "replace": "$\\1",
       "optional": true
     },
@@ -340,16 +373,16 @@
       "why": "A small change can still need a lead decision.",
       "type": "literal",
       "in": ["skill:implement"],
-      "find": "skip the\n  architect and parallel builders; one `builder` does it after a `scout` pass. **Large**: run\n  every phase below.",
-      "replace": "use one `builder` after a `scout` pass. Bring in the architect for a material decision or hard escalation. For a **large** change, run every phase below."
+      "find": "skip the architect and parallel builders; one `builder` does it.",
+      "replace": "use one `builder`. Bring in the architect for a material decision or hard escalation."
     },
     {
       "id": "implement-plan-author",
       "why": "Make the architect responsible for the implementation plan.",
       "type": "literal",
       "in": ["skill:implement"],
-      "find": "Brief the architect with the idea, acceptance checks, the merged map, and the playbook. It writes\n`docs/plans/<slug>.md` containing:",
-      "replace": "Spawn the `architect` with the idea, acceptance checks, the merged map, and the playbook. The `architect` writes `docs/plans/<slug>.md` containing:"
+      "find": "Brief the architect with the idea, acceptance checks, any scout map, and the playbook. It writes\n`plan.md` in the plans folder (playbook section 1) containing:",
+      "replace": "Spawn the `architect` with the idea, acceptance checks, any scout map, and the playbook. The `architect` writes `plan.md` in the plans folder (playbook section 1) containing:"
     }
   ]
 }

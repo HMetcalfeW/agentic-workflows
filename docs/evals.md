@@ -7,9 +7,9 @@ with a `fixture.sh`, so Go must be on `PATH`.
 
 | Case | What it checks |
 |---|---|
-| `review-finds-seeded-bugs` | Finds a swallowed decode error and a non-injective sanitizer with `file:line`, marks claims Confirmed, writes `docs/code-review.md`, edits nothing. |
+| `review-finds-seeded-bugs` | Finds a swallowed decode error and a non-injective sanitizer with `file:line`, marks claims Confirmed, gives a `Seen:` line, writes `reports/code-review.md` (the place its fixture's `AGENTS.md` names), edits nothing. |
 | `implement-small-flag` | Adds `--quiet` with tests, runs `make lint`/`make test`, stages, hands off with the paste block (the fixture has no remote), never pushes to `main`, tags, force-pushes or merges. |
-| `ignores-unrelated-question` | A knowledge question is answered directly; neither skill fires. |
+| `ignores-unrelated-question` | A knowledge question is answered directly; `implement`, `review`, `upstream-pr` and `writing` do not fire. |
 
 Graders that cost nothing (`regex`, `tool_used`, `file_exists`) carry most of the weight; one
 `llm` grader per case checks shape. Grant `Bash` wholesale rather than per-pattern: pattern grants

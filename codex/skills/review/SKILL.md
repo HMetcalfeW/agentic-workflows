@@ -62,14 +62,15 @@ Each brief names the files, the standards to apply, and the checklist:
 - **Operability**: error messages a user can act on, logging level and noise, exit codes.
 
 The brief also carries any **hypotheses** from a prior pass, marked as hypotheses to confirm or
-refute, never as facts. Ask for independent discovery beyond them.
+refute, never as facts. Include earlier findings there for the `Seen:` line, without their scores.
+Ask for independent discovery beyond them.
 
 ## 2. Verify
 
 Each verifier reads the code and, where cheap, reproduces: builds the binary into a temp directory
 outside the repo (`mktemp -d`), runs the failing input, quotes the output. Every finding carries
-Confirmed, Refuted, or Plausible per the playbook. A verifier that cannot reproduce says so.
-Verifiers do not edit the repo; builds and fixtures go in that temp directory.
+Confirmed, Refuted, or Plausible per the playbook, and its `Seen:` line. A verifier that cannot
+reproduce says so. Verifiers do not edit the repo; builds and fixtures go in that temp directory.
 
 For every high-severity finding, spawn a second `verifier` with the code and the claim only, not the
 first verifier's reasoning, and ask it to refute. This pass is not optional and not skipped for
@@ -79,7 +80,7 @@ independently re-verified.
 ## 3. Compile
 
 Merge the reports. Dedupe findings two verifiers reported. Order by severity, then by area. Write
-`docs/code-review.md` in the repo (untracked; Hunter decides whether it is committed) with:
+`code-review.md` in the plans folder (playbook section 1) with:
 
 1. header: date, commit, how the review was produced, environment caveats that affected
    verification. For PR delivery, include the PR link, reviewed head SHA, reviewer identity and
