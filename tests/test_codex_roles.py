@@ -65,7 +65,8 @@ class CodexRoleTests(unittest.TestCase):
         rules = " ".join((ROOT / "claude/CLAUDE.md").read_text(encoding="utf-8").split())
         for requirement in (
             "For all code deliveries, follow the playbook's definition of done",
-            "each PR was opened and received an independent numeric score on its final complete diff",
+            "each PR was opened and that an independent numeric score of its complete diff against "
+            "`main` stands at its final head, given there or carried there as the playbook allows",
             "Independently verify required fixes",
             "the authorized maintainer or process merged the scored head into `main`",
             "Verify local application of the merged result",

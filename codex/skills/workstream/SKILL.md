@@ -16,7 +16,7 @@ board together. A claim stays live while its session shows activity and goes sta
 
 ## 0. Before you start
 
-- If `ws` is not found, stop and tell the owner to run `./bootstrap.sh` in the agent-workflows
+- If `ws` is not found, stop and tell the owner to run `./bootstrap.sh` in the agentic-workflows
   clone. Do not recreate the queue by hand.
 - Run `ws where`. It prints the queue folder from any worktree. Read `README.md` in that folder for
   repo policy on states, merge and install responsibilities, and any additional checks. Follow
