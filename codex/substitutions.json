@@ -34,6 +34,15 @@
       "parts": ["body"]
     },
     {
+      "id": "playbook-plans-folder",
+      "why": "The Codex sandbox writes only inside the workspace, so the default folder must be there.",
+      "type": "literal",
+      "in": ["skill:playbook"],
+      "find": "where it names\n  none, `~/Projects/<repo>-plans/<item>/`. `<item>` is",
+      "replace": "where it names\n  none, or one outside the workspace, `.plans/<item>/` in the workspace, because the Codex sandbox\n  writes only there. Create `.plans/.gitignore` holding one line, `*`, before anything else in it, so\n  that git never sees the folder. It goes when its worktree is removed, so before then put what must\n  be kept in your handoff. `<item>` is",
+      "count": 1
+    },
+    {
       "id": "playbook-model-versions",
       "why": "The version line names Claude models; Codex resolves its own from the live catalog. The routing permission applies to both.",
       "type": "literal",
@@ -47,7 +56,7 @@
       "type": "literal",
       "in": ["skill:playbook"],
       "find": "Hunter's rule: Opus and Fable for design, research and review; Sonnet for implementation; Haiku\nonly for narrow, checkable work. Escalate one tier when a role fails its check twice.",
-      "replace": "Use the architect for architecture, implementation plans, design trade-offs with Hunter, and hard escalations. Use the current Astra model with at least `{effort:reviewer}` for standalone core design or research in a fresh `default` agent with a scoped brief. Use the reviewer for independent review. Route implementation and targeted verification to the builder and verifier. Use the scout for read-only comparisons and lookups across files. Use the checker for fixed gates. Use the runner for pull request and CI steps, with the queue steps that go with them. For a concise evidence summary or mechanical lookup, use the current Luna model with at least `{effort:checker}` in a fresh `default` agent with a scoped brief. Scouts, checkers and runners have no approval authority.\n\nCustom agents inherit the parent session's sandbox. The Never column is enforced by instruction. After a `scout`, `checker`, `verifier` or `reviewer` returns, run `git status --short` and report any change it made."
+      "replace": "Use the architect for architecture, implementation plans, design trade-offs with Hunter, and hard escalations. Use the current Astra model with at least `{effort:reviewer}` for standalone core design or research in a fresh `default` agent with a scoped brief. Use the reviewer for independent review. Route implementation, except a change the `implement` skill (`$implement`) calls Tiny, to the builder, and targeted verification to the verifier. Use the scout for read-only comparisons and lookups across files. Use the checker for fixed gates. Use the runner for pull request and CI steps, with the queue steps that go with them. For a concise evidence summary or mechanical lookup, use the current Luna model with at least `{effort:checker}` in a fresh `default` agent with a scoped brief. Scouts, checkers and runners have no approval authority.\n\nCustom agents inherit the parent session's sandbox. The Never column is enforced by instruction. After a `scout`, `checker`, `verifier` or `reviewer` returns, run `git status --short` and report any change it made."
     },
     {
       "id": "playbook-idle-limit",
@@ -106,6 +115,74 @@
       "in": ["skill:implement"],
       "find": "Load the `playbook` skill first;",
       "replace": "Load the `playbook` skill first (`$playbook`);"
+    },
+    {
+      "id": "implement-load-upstream-pr",
+      "why": "Codex invokes a skill explicitly as $name.",
+      "type": "literal",
+      "in": ["skill:implement"],
+      "find": "load the `upstream-pr` skill",
+      "replace": "load the `upstream-pr` skill (`$upstream-pr`)"
+    },
+    {
+      "id": "upstream-pr-load-playbook",
+      "why": "Codex invokes a skill explicitly as $name.",
+      "type": "literal",
+      "in": ["skill:upstream-pr"],
+      "find": "Load the `playbook` skill first.",
+      "replace": "Load the `playbook` skill first (`$playbook`)."
+    },
+    {
+      "id": "writing-cold-reader",
+      "why": "Codex's general agent is called default; its reviewer loads $playbook.",
+      "type": "literal",
+      "in": [
+        "skill:writing"
+      ],
+      "find": "a fresh `general-purpose` agent",
+      "replace": "a fresh `default` agent",
+      "count": 1
+    },
+    {
+      "id": "upstream-pr-names-implement",
+      "why": "Codex invokes skills by $name.",
+      "type": "literal",
+      "in": [
+        "skill:upstream-pr"
+      ],
+      "find": "adds to the `implement` skill",
+      "replace": "adds to the `implement` skill (`$implement`)",
+      "count": 1
+    },
+    {
+      "id": "upstream-pr-names-implement-review",
+      "why": "Codex invokes skills by $name.",
+      "type": "literal",
+      "in": [
+        "skill:upstream-pr"
+      ],
+      "find": "(`implement` section 5)",
+      "replace": "(`$implement` section 5)",
+      "count": 1
+    },
+    {
+      "id": "playbook-names-implement",
+      "why": "Codex invokes skills by $name.",
+      "type": "literal",
+      "in": [
+        "skill:playbook"
+      ],
+      "find": "the `implement` skill calls Tiny",
+      "replace": "the `implement` skill (`$implement`) calls Tiny",
+      "count": 1
+    },
+    {
+      "id": "upstream-pr-load-writing",
+      "why": "Codex invokes a skill explicitly as $name.",
+      "type": "literal",
+      "in": ["skill:upstream-pr"],
+      "find": "the `writing` skill",
+      "replace": "the `writing` skill (`$writing`)"
     },
     {
       "id": "implement-agent-names",
@@ -184,7 +261,7 @@
       "why": "Escalated work still needs independent verification at a sufficient tier.",
       "type": "literal",
       "in": ["skill:playbook"],
-      "find": "The verifier's tier is at least the producer's tier. Haiku does not judge Sonnet's work; Sonnet\n  does not judge Opus's.",
+      "find": "The verifier's tier is at least the producer's tier. Haiku does not judge Sonnet's work; Sonnet\n  does not judge Opus's. Opus may judge Fable's.",
       "replace": "Use a fresh verifier or reviewer at least as capable as the producer. If its named profile is too low, use the explicit override rule with the verifier or reviewer brief."
     },
     {
@@ -323,7 +400,7 @@
       "why": "Codex has no /name form for skills; guards future edits, matches nothing today.",
       "type": "regex",
       "in": ["skill:*", "agent:*"],
-      "find": "(?<![\\w./<>$-])/(playbook|implement|review)\\b(?![/.\\w-])",
+      "find": "(?<![\\w./<>$-])/(playbook|implement|review|upstream-pr|writing)\\b(?![/.\\w-])",
       "replace": "$\\1",
       "optional": true
     },
@@ -340,16 +417,16 @@
       "why": "A small change can still need a lead decision.",
       "type": "literal",
       "in": ["skill:implement"],
-      "find": "skip the\n  architect and parallel builders; one `builder` does it after a `scout` pass. **Large**: run\n  every phase below.",
-      "replace": "use one `builder` after a `scout` pass. Bring in the architect for a material decision or hard escalation. For a **large** change, run every phase below."
+      "find": "skip the architect and parallel builders; one `builder` does it.",
+      "replace": "use one `builder`. Bring in the architect for a material decision or hard escalation."
     },
     {
       "id": "implement-plan-author",
       "why": "Make the architect responsible for the implementation plan.",
       "type": "literal",
       "in": ["skill:implement"],
-      "find": "Brief the architect with the idea, acceptance checks, the merged map, and the playbook. It writes\n`docs/plans/<slug>.md` containing:",
-      "replace": "Spawn the `architect` with the idea, acceptance checks, the merged map, and the playbook. The `architect` writes `docs/plans/<slug>.md` containing:"
+      "find": "Brief the architect with the idea, acceptance checks, any scout map, and the playbook. It writes\n`plan.md` in the plans folder (playbook section 1) containing:",
+      "replace": "Spawn the `architect` with the idea, acceptance checks, any scout map, and the playbook. The `architect` writes `plan.md` in the plans folder (playbook section 1) containing:"
     }
   ]
 }

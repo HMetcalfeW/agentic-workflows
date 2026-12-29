@@ -95,6 +95,11 @@ cat > README.md <<'EOF'
 
 Toy manifest parser used as an eval fixture. `make lint`, `make test`, `make build`.
 EOF
+cat > AGENTS.md <<'EOF'
+# AGENTS.md
+
+- Review reports go in `reports/code-review.md`, left untracked.
+EOF
 gofmt -w parser
 git init -q -b main
 git add -A

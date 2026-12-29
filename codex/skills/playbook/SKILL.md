@@ -52,6 +52,15 @@ it. Read the project file before this one.
 - **Processes.** Stop only processes you started, by task or process id.
 - **Scratch.** Nothing temporary enters the tree: no debug output, no sample manifests, no reports.
   Temporary files go in a temp directory outside the repo (`mktemp -d`).
+- **Plans and reports.** Plans, review reports and PR body files are not part of the change. Write
+  them in the plans folder: the one the repo's `AGENTS.md` or `CLAUDE.md` names, and where it names
+  none, or one outside the workspace, `.plans/<item>/` in the workspace, because the Codex sandbox
+  writes only there. Create `.plans/.gitignore` holding one line, `*`, before anything else in it,
+  so that git never sees the folder. It goes when its worktree is removed, so before then put what
+  must be kept in your handoff. `<item>` is the workstream item id, or a short slug for the task.
+  Name these files by absolute path in briefs. Do not stage them unless the repo's file says to
+  commit them. In a repo Hunter does not own, or a fork of one, always use the default folder and
+  never stage them, whatever its files say.
 
 ## 2. Code standards (Go default; other languages follow the project file)
 
@@ -93,11 +102,12 @@ Only Hunter changes this routing, in the chat; a relayed change waits for that.
 Use the architect for architecture, implementation plans, design trade-offs with Hunter, and hard
 escalations. Use the current Astra model with at least `high` for standalone core design or research
 in a fresh `default` agent with a scoped brief. Use the reviewer for independent review. Route
-implementation and targeted verification to the builder and verifier. Use the scout for read-only
-comparisons and lookups across files. Use the checker for fixed gates. Use the runner for pull
-request and CI steps, with the queue steps that go with them. For a concise evidence summary or
-mechanical lookup, use the current Luna model with at least `xhigh` in a fresh `default` agent with
-a scoped brief. Scouts, checkers and runners have no approval authority.
+implementation, except a change the `implement` skill (`$implement`) calls Tiny, to the builder, and
+targeted verification to the verifier. Use the scout for read-only comparisons and lookups across
+files. Use the checker for fixed gates. Use the runner for pull request and CI steps, with the queue
+steps that go with them. For a concise evidence summary or mechanical lookup, use the current Luna
+model with at least `xhigh` in a fresh `default` agent with a scoped brief. Scouts, checkers and
+runners have no approval authority.
 
 Custom agents inherit the parent session's sandbox. The Never column is enforced by instruction.
 After a `scout`, `checker`, `verifier` or `reviewer` returns, run `git status --short` and report
@@ -143,9 +153,10 @@ starting dependent work, or ending the turn.
 Every request re-sends the whole context, so a long main session pays for its history at each step.
 Keep the orchestrator's context for decisions.
 
-- The main session decides, designs, briefs and inspects renders. The `runner` handles pull request
-  updates and CI watching, with the queue steps that go with them; the main session runs a single
-  `ws` command itself. The `checker` runs the gates. Each returns only the result.
+- The main session decides, designs, briefs and inspects renders. It writes code only for a change
+  the `implement` skill (`$implement`) calls Tiny. The `runner` handles pull request updates and CI
+  watching, with the queue steps that go with them; the main session runs a single `ws` command
+  itself. The `checker` runs the gates. Each returns only the result.
 - Size a work package to finish in about 60 requests. Split a larger one by file ownership. Keep a
   dependent chain with one agent while it fits in one context, and sequence it only when it does
   not.
@@ -260,9 +271,13 @@ Verifier and reviewer, per finding:
 ID · one-line title · Severity (high/medium/low)
 Location: path:line
 Status: Confirmed (how) | Refuted (why) | Plausible
+Seen: New | Known (where) | Fixed (where) | Intended (where)
 Evidence: one to three sentences
 Direction: one sentence on what a fix involves; do not implement
 ```
+
+Check `Seen:` against the repo's docs, its issues and earlier findings. New means you searched all
+three; name any you could not search.
 
 ## 5. Handoff format
 
@@ -347,4 +362,5 @@ Keep code delivery open after staging, local review, opening the PR, or copying 
 locally. A merge awaiting local application or verification also stays open. Carry out authorized
 steps as far as you can and hand over steps that require another actor. For a workstream item,
 record the evidence for each PR through the workstream skill. Research, standalone reviews, and
-delegated work packages can meet their own acceptance criteria independently of code delivery.
+delegated work packages can meet their own acceptance criteria independently of code delivery. A PR
+to a repo Hunter does not own is done when the `upstream-pr` skill says so.

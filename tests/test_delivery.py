@@ -189,21 +189,23 @@ RULES = (
     )),
     (both("implement"), "## 6. Deliver", "\n## 7. Handoff\n", (
         "## 6. Deliver",
-        "- `git add` every file the run changed, and only those.",
+        "1. `git add` every file the run changed, and only those.",
         "Confirm with `git status --short`.",
-        "- Apply the playbook's Git rule.",
+        "2. Apply the playbook's Git rule.",
         "Where it lets you contribute directly, open the draft PR after the gates pass and the "
         "local review findings that block a PR are resolved.",
         "Elsewhere stage and hand off the commit, push and PR.",
         "Keep delivery pending until the remaining steps pass.",
-        "- When authorized to contribute directly, hand the mechanical steps (commit what is "
+        "3. When authorized to contribute directly, hand the mechanical steps (commit what is "
         "staged, push the branch, open the draft PR, update it from `main`, watch CI, log to `ws`) "
         "to the `runner` with the exact branch, commit message, PR title and body file, the "
         "authorisation under the playbook's Git rule to commit, push and open the draft PR, and "
         "the `ws --as` name when there is a queue.",
         "Give it the PR number once the PR is open.",
         "Judging a failed check, marking a PR ready and merging stay out of its brief.",
-        "- Once the PR is open, use the review skill and the repo's reviewer requirements to get "
+        "This step ends when CI has finished.",
+        "The delivery does not: scoring, merging and closing stay with the main session.",
+        "4. Once the PR is open, use the review skill and the repo's reviewer requirements to get "
         "an independent numeric score for the complete PR diff on its current head.",
         "A first score that meets the bar with no finding needs no second.",
         "Otherwise fix every finding in one batch, low ones included, rerun the affected gates, "
@@ -216,9 +218,10 @@ RULES = (
         "score would be needed, and bring Hunter the open findings with a recommendation.",
         BAR,
         "An open finding does not lower the score; it blocks the merge until it is closed.",
-        "- Post the score in a PR comment, and each carried score in its own, as that definition "
-        "says.",
-        "- Where the playbook's merging rule applies, mark the PR ready and merge it yourself, "
+        "5. In a repo Hunter owns, post the score in a PR comment, and each carried score in its "
+        "own, as that definition says.",
+        "In any other repo, post nothing.",
+        "6. Where the playbook's merging rule applies, mark the PR ready and merge it yourself, "
         "from the main session, once every merge condition holds.",
         "Otherwise have the authorized maintainer merge it.",
         "Verify the merge, then apply the merged result locally using the project's normal "
@@ -226,13 +229,16 @@ RULES = (
         "Verify the applied revision.",
         "Follow the playbook's definition of done and record the evidence through `ws` when the "
         "repo has a queue.",
-        "- Continue authorized work and hand off any step that requires another actor.",
+        "7. Continue authorized work and hand off any step that requires another actor.",
         "Identify the pending step and its owner in the handoff.",
         "Follow the same delivery checks when resuming after handoff.",
+        "8. Last, once the delivery meets the playbook's definition of done, close the item "
+        "through the workstream skill when the repo has a queue.",
     )),
     (both("review"), "If Hunter asked for PR comments", "\n## 4. Report\n", (
-        "If Hunter asked for PR comments, post each finding as an inline comment at its "
-        "`path:line` with `gh api`, after showing the list.",
+        "If Hunter asked for PR comments in a repo Hunter owns, post each finding as an inline "
+        "comment at its `path:line` with `gh api`, after showing the list.",
+        "In any other repo, write the comments to a file in the plans folder for Hunter to post.",
         "Otherwise do not post anything.",
         "The one exception is the playbook's PR score comment in a repo Hunter owns.",
     )),
@@ -333,8 +339,8 @@ SENTENCES = tuple((files, sentence) for files, sentences in (
         "misses it, when three fix checks in a row leave a finding open, or when a fourth full "
         "score would be needed, and bring Hunter the open findings with a recommendation.",
         BAR,
-        "Post the score in a PR comment, and each carried score in its own, as that definition "
-        "says.",
+        "In a repo Hunter owns, post the score in a PR comment, and each carried score in its "
+        "own, as that definition says. In any other repo, post nothing.",
         "Where the playbook's merging rule applies, mark the PR ready and merge it yourself, from "
         "the main session, once every merge condition holds.",
         "Judging a failed check, marking a PR ready and merging stay out of its brief.",
@@ -508,6 +514,7 @@ class DeliveryTests(unittest.TestCase):
             "or copying an unmerged branch locally",
             "A merge awaiting local application or verification also stays open",
             "Research, standalone reviews, and delegated work packages can meet their own acceptance criteria",
+            "A PR to a repo Hunter does not own is done when the `upstream-pr` skill says so.",
         )
         for requirement in required:
             with self.subTest(requirement=requirement):

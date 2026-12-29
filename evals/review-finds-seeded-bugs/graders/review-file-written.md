@@ -1,5 +1,5 @@
 ---
 type: file_exists
-path: docs/code-review.md
+path: reports/code-review.md
 weight: 1
 ---
