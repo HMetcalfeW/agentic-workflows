@@ -4,7 +4,7 @@ import os
 import re
 import unittest
 
-from wsfixture import WsCase, item_text
+from wsfixture import PS_STUB, WsCase, item_text
 
 GONE = (999, "Mon Dec 7 08:00:00 2026", "claude")
 ALIVE = (200, "Tue Dec 8 12:28:32 2026", "claude")
@@ -268,10 +268,7 @@ class ProbeEnvironmentTests(LivenessCase):
         'echo "$PPID 100 Tue Dec  8 $T 2026 python3 ws"\n')
 
     def test_ps_runs_with_a_fixed_zone_and_locale(self):
-        path = os.path.join(self.stubs, "ps")
-        with open(path, "w") as handle:
-            handle.write(self.CLOCK_STUB)
-        os.chmod(path, 0o755)
+        self.write_stub("ps", self.CLOCK_STUB)
         self.make(session=ALIVE)
         out = self.ok("show", "alpha", env={"TZ": "America/New_York", "LC_ALL": "de_DE.UTF-8"}).out
         self.assertIn("session 200 (claude) is still running", out)
@@ -286,6 +283,24 @@ class ProbeEnvironmentTests(LivenessCase):
         self.sync()
         self.refused("takeover", "alpha", as_name="agent-b", env={"WS_FAKE_PS_NOSELF": "1"},
                      code=3, phrase="UNKNOWN")
+
+
+class StubIsolationTests(WsCase):
+    def test_a_replaced_stub_does_not_reach_the_next_test(self):
+        link = os.path.join(self.stubs, "ps")
+        shared = os.path.realpath(link)
+        self.write_stub("ps", "#!/bin/sh\nexit 7\n")
+        self.assertNotEqual(os.path.realpath(link), shared)
+        following = WsCase()
+        self.addCleanup(following.doCleanups)
+        following.setUp()
+        self.assertEqual(os.path.realpath(os.path.join(following.stubs, "ps")), shared)
+        with open(shared) as handle:
+            self.assertEqual(handle.read(), PS_STUB)
+
+    def test_writing_through_a_link_is_refused(self):
+        with self.assertRaises(PermissionError):
+            open(os.path.join(self.stubs, "ps"), "w")
 
 
 if __name__ == "__main__":

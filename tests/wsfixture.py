@@ -10,8 +10,16 @@ $WS_GH_LOG (and its working directory to $WS_GH_LOG.cwd), then prints $WS_FAKE_G
 list.json for `pr view` and `pr list`; it exits 1 when WS_FAKE_GH is unset. bin/ws never reads
 these variables; only the stubs do.
 
+The git wrapper is added by use_git_wrapper(). It appends the arguments of every git call that ws
+makes to $WS_GIT_LOG, sources $WS_GIT_HOOK first when the arguments hold $WS_GIT_HOOK_ON, and then
+runs the real git. The fixture's own git() calls are neither logged nor hooked.
+
+Tests do not write the stubs themselves: each script is one read-only file per test process, and
+write_stub() links to it from the test's own stubs folder, so replacing a stub replaces a link.
+
 WS_TEST_BIN points the suite at another copy of ws, to show that a test fails on the old code.
 """
+import atexit
 import collections
 import json
 import os
@@ -46,6 +54,16 @@ case "$1 $2" in
   *) exit 1 ;;
 esac
 """
+GIT_WRAPPER = """#!/bin/sh
+REAL_GIT='%s'
+if [ -n "${WS_GIT_LOG:-}" ]; then
+  printf '%%s\\n' "$*" >> "$WS_GIT_LOG"
+fi
+if [ -n "${WS_GIT_HOOK:-}" ]; then
+  case "$*" in *"$WS_GIT_HOOK_ON"*) . "$WS_GIT_HOOK" ;; esac
+fi
+exec "$REAL_GIT" "$@"
+"""
 # 100 (zsh) is a child of 200 (claude); tests set WS_PARENT_PID=100.
 PS_DEFAULT = ("100   200 Tue Dec  8 12:28:33 2026 -zsh\n"
               "200     1 Tue Dec  8 12:28:32 2026 claude\n")
@@ -65,6 +83,32 @@ def item_text(iid, title=None, state="queued", owner="", next_step="Do the thing
     lines += [next_step] if next_step else []
     lines += ["## Acceptance", "Acceptance text.", "## Log", "- 2026-12-01 10:00 agent-a: created"]
     return "\n".join(lines) + "\n"
+
+
+STUB_ROOT = tempfile.mkdtemp(prefix="ws-stubs-")
+atexit.register(shutil.rmtree, STUB_ROOT, True)
+SHARED_STUBS = {}
+
+
+def shared_stub(name, script):
+    """The one executable this test process keeps for a script."""
+    # made and run once: a malware scan can stall a new script's first run past what ws gives ps
+    if (name, script) not in SHARED_STUBS:
+        path = os.path.join(tempfile.mkdtemp(dir=STUB_ROOT), name)
+        with open(path, "w") as handle:
+            handle.write(script)
+        os.chmod(path, 0o555)
+        subprocess.run([path, "--version"], env={"PATH": os.environ.get("PATH", os.defpath)},
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+        SHARED_STUBS[name, script] = path
+    return SHARED_STUBS[name, script]
+
+
+def relink(target, link):
+    if os.path.lexists(link):
+        os.remove(link)
+    os.symlink(target, link)
 
 
 class WsCase(unittest.TestCase):
@@ -91,14 +135,12 @@ class WsCase(unittest.TestCase):
         self.gh_dir = os.path.join(self.tmp, "gh")
         self.gh_log = os.path.join(self.tmp, "gh.log")
         self._gh = {}
+        self.git_log = os.path.join(self.tmp, "git.log")
         if self.auto_board:
             self.assertEqual(self.ws("board").code, 0)
 
     def write_stub(self, name, script):
-        path = os.path.join(self.stubs, name)
-        with open(path, "w") as handle:
-            handle.write(script)
-        os.chmod(path, 0o755)
+        relink(shared_stub(name, script), os.path.join(self.stubs, name))
 
     # -- probes
 
@@ -114,11 +156,13 @@ class WsCase(unittest.TestCase):
 
     # -- gh
 
-    def use_gh(self, prs=None, view=None, code=0, stderr="", sleep=None, output=None):
-        """What the gh stub answers. output replaces the whole `pr list` text."""
+    def use_gh(self, prs=None, view=None, code=0, stderr="", sleep=None, output=None,
+               view_output=None):
+        """What the gh stub answers. output and view_output replace the whole JSON text."""
         text = json.dumps(prs or []) if output is None else output
         self.write_abs(os.path.join(self.gh_dir, "list.json"), text)
-        self.write_abs(os.path.join(self.gh_dir, "view.json"), json.dumps(view or {}))
+        text = json.dumps(view or {}) if view_output is None else view_output
+        self.write_abs(os.path.join(self.gh_dir, "view.json"), text)
         self.write_abs(os.path.join(self.gh_dir, "stderr"), stderr)
         self._gh = {"WS_FAKE_GH": self.gh_dir}
         if code:
@@ -127,17 +171,30 @@ class WsCase(unittest.TestCase):
             self._gh["WS_FAKE_GH_SLEEP"] = str(sleep)
 
     def gh_calls(self):
-        if not os.path.exists(self.gh_log):
+        return self._lines(self.gh_log)
+
+    def _lines(self, path):
+        if not os.path.exists(path):
             return []
-        with open(self.gh_log) as handle:
+        with open(path) as handle:
             return handle.read().splitlines()
+
+    # -- git
+
+    def use_git_wrapper(self):
+        self.write_stub("git", GIT_WRAPPER % shutil.which("git"))
+
+    def git_calls(self):
+        return self._lines(self.git_log)
 
     def no_gh_path(self):
         """A whole PATH without gh: the ps and lsof stubs, git, and what the stubs run."""
         folder = os.path.join(self.tmp, "no-gh")
         os.makedirs(folder, exist_ok=True)
-        for name in ("ps", "lsof"):
-            shutil.copy2(os.path.join(self.stubs, name), os.path.join(folder, name))
+        for name in ("ps", "lsof", "git"):      # git only when use_git_wrapper() put it there
+            stub = os.path.join(self.stubs, name)
+            if os.path.lexists(stub):
+                relink(os.path.realpath(stub), os.path.join(folder, name))
         for name in ("git", "cat", "grep"):
             link = os.path.join(folder, name)
             if not os.path.lexists(link):
@@ -149,7 +206,8 @@ class WsCase(unittest.TestCase):
     def env(self, extra=None):
         env = dict(os.environ)
         for name in ("WS_QUEUE", "WS_AGENT", "CLAUDECODE", "CODEX_SANDBOX", "WS_LOCK_TIMEOUT",
-                     "WS_GH_TIMEOUT", "WS_FAKE_GH", "WS_FAKE_GH_CODE", "WS_FAKE_GH_SLEEP"):
+                     "WS_GH_TIMEOUT", "WS_FAKE_GH", "WS_FAKE_GH_CODE", "WS_FAKE_GH_SLEEP",
+                     "WS_GIT_LOG", "WS_GIT_HOOK", "WS_GIT_HOOK_ON"):
             env.pop(name, None)
         env.update({"HOME": self.home, "GIT_CONFIG_GLOBAL": os.devnull,
                     "GIT_CONFIG_SYSTEM": os.devnull, "WS_PARENT_PID": "100",
@@ -169,7 +227,7 @@ class WsCase(unittest.TestCase):
     def ws(self, *args, **kw):
         as_name = kw.pop("as_name", "agent-a")
         queue = kw.pop("queue", True)
-        env = self.env(kw.pop("env", None))
+        env = self.env(dict({"WS_GIT_LOG": self.git_log}, **kw.pop("env", None) or {}))
         argv = [sys.executable, WS] + list(args)
         if queue:
             argv += ["--queue", self.q]

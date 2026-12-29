@@ -24,6 +24,7 @@ TOP_KEYS = {"v", "queue", "prs", "git", "needs_person", "running", "open_prs", "
 ITEM_KEYS = {"id", "title", "state", "priority", "size", "owner", "updated", "next", "branch",
              "worktree", "pr", "claim"}
 OID = "a" * 40
+CLOSE_HINT = "  see what a close would do: ws close ID --as NAME"
 SESSION = (200, "Tue Dec 8 12:28:32 2026", "claude")
 DEAD = (999, "Tue Dec 8 12:00:00 2026", "codex")
 
@@ -55,7 +56,7 @@ def sections(text):
         if name:
             rows = []
             found[name] = (line, rows)
-        elif line.startswith("  ") and rows is not None:
+        elif line.startswith("  ") and rows is not None and line != CLOSE_HINT:
             rows.append(line.strip())
         else:
             rows = None

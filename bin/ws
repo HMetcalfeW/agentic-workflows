@@ -14,6 +14,7 @@ import fcntl
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -38,6 +39,18 @@ STATES = OPEN_STATES + ACTIVE + PARKED + FINISHED
 LANDED = ("merged", "installed", "verified", "done")
 PR_LIMIT = 200
 PR_FIELDS = "number,title,state,isDraft,headRefName,headRefOid,baseRefName,url"
+VIEW_FIELDS = "number,state,headRefOid,headRefName,baseRefName,url"
+STACK_LIMIT = 5
+NAMED_LIMIT = 5
+# ignored folders that ws close may delete with a worktree: a build or a tool makes them again
+REBUILDABLE_DIRS = frozenset((
+    ".bin", ".build", ".cache", ".gocache", ".mypy_cache", ".pytest_cache", ".ruff_cache",
+    ".terraform", ".venv", "DerivedData", "__pycache__", "build", "coverage", "dist",
+    "node_modules", "target"))
+BRANCH_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*")
+# variables that would point git at another repository than the folder ws runs it in
+GIT_REDIRECTS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+                 "GIT_OBJECT_DIRECTORY", "GIT_NAMESPACE")
 SECTION_LIMIT = 10
 READY_LIMIT = 5
 BOARD_ORDER = ("claimed", "building", "review", "fixing", "ci", "staged", "merged", "blocked",
@@ -60,7 +73,7 @@ Every agent session working on this repo shares this folder. It is managed by `w
 - `items/<id>.md`: one file per workstream. `ws` writes the front matter, Next step and Log.
   Goal and Acceptance are prose you edit.
 - `claims/<id>/`: exists while a session holds the item.
-- `archive/`: finished items, moved by `ws archive`.
+- `archive/`: finished items, moved by `ws close` or `ws archive`.
 - `artifacts/<id>/`: anything an item needs to keep.
 - `ws.json` (optional): `{"ttl_minutes": 60}`.
 
@@ -773,10 +786,11 @@ def load_config(qpath):
     return cfg
 
 
-def run_git(argv, cwd=None):
+def run_git(argv, cwd=None, timeout=20, env=None):
     try:
         return subprocess.run(["git"] + argv, cwd=cwd, stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
+                              env=env)
     except (OSError, subprocess.SubprocessError):
         return None
 
@@ -1098,12 +1112,17 @@ def read_arg(text):
 
 # ---------------------------------------------------------------- liveness
 
+def worktree_options(queue, raw):
+    """The folders a recorded worktree value can mean, in the order they are tried."""
+    if os.path.isabs(raw):
+        return [raw]
+    return [os.path.join(os.path.dirname(queue.main), raw), os.path.join(queue.main, raw)]
+
+
 def worktree_dirs(queue, item):
     found = []
     for raw in (item.worktrees() if item else []):
-        options = [raw] if os.path.isabs(raw) else [os.path.join(os.path.dirname(queue.main), raw),
-                                                    os.path.join(queue.main, raw)]
-        for option in options:
+        for option in worktree_options(queue, raw):
             if os.path.isdir(option):
                 real = os.path.realpath(option)
                 if real not in found:
@@ -1239,8 +1258,12 @@ def first_line(raw):
     return plain(lines[0]) if lines else "no message"
 
 
+def git_env():
+    return {k: v for k, v in os.environ.items() if k not in GIT_REDIRECTS}
+
+
 def git_answer(argv, cwd):
-    done = run_git(argv, cwd)
+    done = run_git(argv, cwd, env=git_env())
     if done is None:
         return Answer(None, "git could not be run")
     if done.returncode != 0:
@@ -1465,9 +1488,13 @@ def require_owner_if_claimed(ctx, iid):
     return claim
 
 
+def bad_claim_text(iid):
+    return "claims/%s is a symlink or not a directory; ws will not use it; remove it by hand" % iid
+
+
 def require_not_bad_claim(ctx, iid):
     if iid in ctx.badclaims:
-        die(3, "claims/%s is a symlink or not a directory; ws will not use it; remove it by hand" % iid)
+        die(3, bad_claim_text(iid))
 
 
 def refresh_step(ctx, claim):
@@ -1847,17 +1874,25 @@ def act_archive(ctx):
                 iid, item.state() or "?", ", ".join(FINISHED)))
         if iid in ctx.claims or iid in ctx.badclaims:
             die(3, "%s is still claimed; release the claim first" % iid)
-        if os.path.lexists(ctx.q.p("archive", iid + ".md")) or any(
-                a.lower() == iid.lower() for a in ctx.archived):
+        if archive_taken(ctx, iid):
             die(3, "archive/%s.md already exists" % iid)
     if len(set(ids)) != len(ids):
         die(2, "an id is listed twice")
     for iid in ids:
-        item = ctx.items.pop(iid)
-        item.append_log(ctx.me, "archived")
-        ctx.archived.add(iid)
-        ctx.step(1, "items/%s.md: archived to archive/%s.md" % (iid, iid),
-                 lambda it=item: move_to_archive(ctx, it))
+        add_archive_step(ctx, iid)
+
+
+def archive_taken(ctx, iid):
+    return os.path.lexists(ctx.q.p("archive", iid + ".md")) or any(
+        a.lower() == iid.lower() for a in ctx.archived)
+
+
+def add_archive_step(ctx, iid):
+    item = ctx.items.pop(iid)
+    item.append_log(ctx.me, "archived")
+    ctx.archived.add(iid)
+    ctx.step(1, "items/%s.md: archived to archive/%s.md" % (iid, iid),
+             lambda: move_to_archive(ctx, item))
 
 
 def move_to_archive(ctx, item):
@@ -2383,6 +2418,8 @@ def status_lines(ctx, doc, worktrees, branches):
     out += section_lines("Merged or finished, not closed", doc["not_closed"], not_closed_cells,
                          show_all)
     out += unnamed_lines(doc["unnamed_merged"], show_all)
+    if doc["not_closed"]:
+        out.append("  see what a close would do: ws close ID --as NAME")
     ready = doc["next_ready"] if show_all else doc["next_ready"][:READY_LIMIT]
     queued = doc["counts"]["queued"]
     count = "%d of %d queued" % (len(ready), queued) if queued else "0"
@@ -2407,6 +2444,602 @@ def cmd_status(args):
         else:
             ctx.out.extend(status_lines(ctx, doc, worktrees, branches))
     return run_read(args, action)
+
+
+# ---------------------------------------------------------------- close
+#
+# Everything here fails closed: a question that cannot be answered is a refusal, and nothing is
+# removed or written until every check has passed.
+
+LSOF_ESCAPE = re.compile(rb"\\(x[0-9a-fA-F]{2}|[\\bfnrt])")
+LSOF_LETTERS = {b"\\": b"\\", b"b": b"\b", b"f": b"\f", b"n": b"\n", b"r": b"\r", b"t": b"\t"}
+
+
+def lsof_path(text):
+    """Undoes the escapes lsof writes for bytes outside ASCII in the C locale."""
+    def byte(match):
+        code = match.group(1)
+        return bytes([int(code[1:], 16)]) if code[:1] == b"x" else LSOF_LETTERS[code]
+    raw = text.encode("utf-8", "surrogateescape")
+    return LSOF_ESCAPE.sub(byte, raw).decode("utf-8", "surrogateescape")
+
+
+def same_dir(one, other):
+    try:
+        return os.path.samefile(one, other)
+    except (OSError, ValueError):
+        return False
+
+
+def inside(path, tree):
+    """True when path is tree or lies in it, whatever case or spelling reaches it."""
+    base = fold(tree).rstrip("/")
+    if fold(path) == base or fold(path).startswith(base + "/"):
+        return True
+    while path != os.path.dirname(path):
+        if same_dir(path, tree):
+            return True
+        path = os.path.dirname(path)
+    return False
+
+
+def path_keys(queue, raws):
+    return set(fold(os.path.realpath(o)) for raw in raws for o in worktree_options(queue, raw))
+
+
+def branch_in_use(tree):
+    """The branch a detached worktree is rebasing or bisecting, else None."""
+    gdir = git_dir_of(tree)
+    for name in ("rebase-merge/head-name", "rebase-apply/head-name", "BISECT_START"):
+        try:
+            text = read_text(os.path.join(gdir or tree, name)).strip()
+        except OSError:
+            continue
+        return text[len("refs/heads/"):] if text.startswith("refs/heads/") else text
+    return None
+
+
+def recorded(item):
+    """(worktree values, branches) of an item, read line by line when it does not parse."""
+    if item.parsed:
+        return item.worktrees(), [item.get("branch")]
+    trees, branches = [], []
+    for line in item.lines:
+        match = KEY_RE.match(line.rstrip())
+        if match and match.group(1) == "worktree":
+            trees += [unquote(p.strip()) for p in match.group(2).split(",") if p.strip()]
+        elif match and match.group(1) == "branch":
+            branches.append(unquote(match.group(2).strip()))
+    return trees, branches
+
+
+def shown(path):
+    return plain(path, CELL_LIMIT)
+
+
+def worktree_status(tree):
+    """Answer((porcelain lines of what is not committed, ignored paths)) for a worktree."""
+    # named outright: status.showUntrackedFiles=no would hide files that a removal deletes;
+    # --no-optional-locks keeps this from rewriting the index, which counts as activity;
+    # matching names an ignored folder where the rule hits it, not some parent of it
+    got = git_answer(["--no-optional-locks", "status", "--porcelain", "-z", "--ignored=matching",
+                      "--untracked-files=normal"], tree)
+    if got.reason:
+        return got
+    dirty, ignored = [], []
+    fields = iter(field for field in got.data.split("\0") if field)
+    for field in fields:
+        if field.startswith("!! "):
+            ignored.append(field[3:])
+            continue
+        dirty.append(field)
+        if "R" in field[:2] or "C" in field[:2]:
+            next(fields, None)      # the name it came from
+    return Answer((dirty, ignored), None)
+
+
+def sort_ignored(tree, ignored):
+    """Answer((what a build or a tool makes again, what may be gone for good)) of ignored paths."""
+    got = git_answer(["ls-files", "-z"], tree)
+    if got.reason:
+        return got
+    tracked = set()     # folders that hold tracked files
+    for name in got.data.split("\0"):
+        parts = fold(name).split("/")
+        tracked.update("/".join(parts[:end]) for end in range(1, len(parts)))
+    rebuildable, unknown = [], []
+    for path in ignored:
+        parts = path.rstrip("/").split("/")
+        folders = len(parts) if path.endswith("/") else len(parts) - 1
+        # a cache that ignores itself is listed by its contents, so look at the folders above
+        root = next(("/".join(parts[:end + 1]) + "/" for end in range(folders)
+                     if parts[end] in REBUILDABLE_DIRS
+                     and fold("/".join(parts[:end + 1])) not in tracked), None)
+        full = os.path.join(tree, path)
+        if (root is None and (parts[-1] == ".DS_Store" or parts[-1].endswith(".pyc"))
+                and os.path.isfile(full) and not os.path.islink(full)):
+            root = path
+        if root is None or ".workstreams" in [fold(part) for part in parts]:
+            unknown.append(path)
+        elif root not in rebuildable:
+            rebuildable.append(root)
+    return Answer((rebuildable, unknown), None)
+
+
+def named_paths(paths):
+    return ", ".join(shown(CONTROL_RE.sub("?", path)) for path in paths[:NAMED_LIMIT])
+
+
+def ignored_text(tree, unknown):
+    return ("%s has %d ignored path(s) that removing it would delete for good: %s. Move out what "
+            "you need, delete the rest, then close again" % (shown(tree), len(unknown),
+                                                            named_paths(unknown)))
+
+
+class Close(object):
+    """The checks of ws close and what they found; the dry run and --apply read the same answers."""
+
+    def __init__(self, ctx, iid, item):
+        self.ctx, self.iid, self.item = ctx, iid, item
+        self.main = ctx.q.main
+        self.trees = item.worktrees()
+        self.branch = item.get("branch")
+        self.claim = ctx.claims.get(iid)
+        self.usable = self.branch if BRANCH_RE.fullmatch(self.branch) else ""
+        self.lines, self.refusals = [], 0
+        self.listed, self.branches = [], {}
+        self.entry = None     # the listed worktree the item records
+        self.tree = None      # the folder to remove, when it passed far enough to be named
+        self.tip = None       # the commit of the local branch, when there is one to delete
+        self.ignored = []
+        self.pr = None        # the PR number, once gh proved the merge
+
+    def ok(self, text):
+        self.lines.append("ok      " + text)
+
+    def skip(self, text):
+        self.lines.append("skipped " + text)
+
+    def refuse(self, text):
+        self.lines.append("REFUSE  " + text)
+        self.refusals += 1
+
+    def run(self):
+        self.check_queue()
+        self.check_git()
+        self.check_pr()
+
+    # -- the queue
+
+    def check_queue(self):
+        state = self.item.state()
+        if state in FINISHED:
+            self.ok("%s is %s" % (self.iid, state))
+        else:
+            self.refuse('%s is %s; close needs a finished state (%s). Finish it first: '
+                        'ws state %s done -m "..."' % (
+                            self.iid, plain(state) or "?", ", ".join(FINISHED), self.iid))
+        self.check_claim()
+        if archive_taken(self.ctx, self.iid):
+            self.refuse("archive/%s.md already exists" % self.iid)
+        self.check_fields()
+        self.check_other_items()
+
+    def check_claim(self):
+        if self.iid in self.ctx.badclaims:
+            return self.refuse(bad_claim_text(self.iid))
+        if self.claim is None:
+            return self.ok("no claim")
+        if owns(self.claim, self.ctx.me):
+            return self.ok("the claim is yours")
+        text, verdict = held_message(self.ctx, self.claim, self.iid)
+        if verdict.kind == "STALE":
+            return self.ok("the claim of %s is STALE" % plain(self.claim.holder))
+        self.refuse("%s; ws close will not release a claim that is LIVE or UNKNOWN" % scrub(text))
+
+    def check_fields(self):
+        if len(self.trees) > 1:
+            self.refuse("%s records %d worktrees; ws close handles one. Fix it: ws set %s "
+                        "worktree=PATH" % (self.iid, len(self.trees), self.iid))
+        if self.branch and not self.usable:
+            self.refuse("branch %s is not a name ws close will pass to git" % plain(self.branch))
+        if self.trees and not self.branch:
+            self.refuse("%s records a worktree and no branch; record it: ws set %s branch=NAME" % (
+                self.iid, self.iid))
+
+    def check_other_items(self):
+        if not self.trees and not self.branch:
+            return
+        mine = path_keys(self.ctx.q, self.trees)
+        before = self.refusals
+        for stem, other in sorted(self.ctx.items.items()):
+            if stem == self.iid or (other.parsed and other.state() in FINISHED):
+                continue
+            if other.link:
+                self.refuse("items/%s.md is a symlink, so ws cannot tell what it records" % (
+                    plain(stem)))
+                continue
+            trees, branches = recorded(other)
+            what = "worktree" if mine & path_keys(self.ctx.q, trees) else ""
+            if not what and self.branch and fold(self.branch) in [fold(b) for b in branches]:
+                what = "branch"
+            if what:
+                state = plain(other.state()) if other.parsed else "does not parse"
+                self.refuse("%s (%s) records the same %s; close or change that item first" % (
+                    plain(stem), state, what))
+        if self.refusals == before:
+            self.ok("no other open item records the worktree or the branch")
+
+    # -- git
+
+    def check_git(self):
+        if not self.trees and not self.branch:
+            return self.skip("git and PR checks: the item records no branch and no worktree")
+        if not self.read_repository():
+            return
+        if len(self.trees) == 1:
+            self.check_worktree(self.trees[0])
+        if self.usable:
+            self.check_stashes()
+        if self.tree:
+            self.check_use()
+        if self.usable:
+            self.check_branch()
+
+    def read_repository(self):
+        trees, branches = list_worktrees(self.main), list_branches(self.main)
+        reason = trees.reason or branches.reason
+        # a queue folder inside some other checkout must not have that repository acted on
+        if not reason and not os.path.lexists(os.path.join(self.main, ".git")):
+            reason = "it is not the top of a git checkout"
+        if reason:
+            self.refuse("cannot inspect git in %s: %s" % (shown(self.main), reason))
+            return False
+        self.listed, self.branches = trees.data, branches.data
+        return True
+
+    def check_worktree(self, raw):
+        options = worktree_options(self.ctx.q, raw)
+        found = next((o for o in options if os.path.isdir(o)), None)
+        found = found or next((o for o in options if os.path.lexists(o)), None)
+        if found is None:
+            return self.check_gone(raw)
+        path = os.path.realpath(found)
+        self.entry = next((t for t in self.listed if same_dir(t.path, path)), None)
+        if self.entry is None:
+            return self.refuse("%s is not a worktree of this repository" % shown(path))
+        if self.entry == self.listed[0] or same_dir(path, self.main):
+            return self.refuse("%s is the main checkout; ws close never removes it" % shown(path))
+        self.tree = path
+        self.check_checkout()
+        self.check_files()
+
+    def check_use(self):
+        """Who stands in the worktree, and what else a removal would take with it."""
+        self.check_processes()
+        if inside(os.path.realpath(os.getcwd()), self.tree):
+            self.refuse("you are inside %s; run ws close from the main checkout" % shown(self.tree))
+        self.check_contents()
+
+    def check_gone(self, raw):
+        keys = path_keys(self.ctx.q, [raw])
+        self.entry = next((t for t in self.listed if fold(os.path.realpath(t.path)) in keys), None)
+        if self.entry is None:
+            return self.ok("worktree %s is already gone" % shown(raw))
+        self.refuse("git still lists %s but the directory is gone; run git worktree prune, then "
+                    "close again" % shown(self.entry.path))
+
+    def check_checkout(self):
+        if self.entry.locked:
+            self.refuse("%s is locked (git worktree lock)" % shown(self.tree))
+        if not self.usable:
+            return
+        if self.entry.branch != self.usable:
+            on = plain(self.entry.branch) if self.entry.branch else "a detached HEAD"
+            return self.refuse("%s is on %s, not %s; ws close removes a worktree only while it "
+                               "holds the item's branch" % (shown(self.tree), on, self.usable))
+        self.ok("%s is a linked worktree of this repository, on %s" % (shown(self.tree), self.usable))
+
+    def check_files(self):
+        top = git_answer(["rev-parse", "--show-toplevel"], self.tree)
+        if not top.reason and not same_dir(top.data.rstrip("\n"), self.tree):
+            return self.refuse("%s is not a worktree of this repository" % shown(self.tree))
+        got = worktree_status(self.tree)
+        reason = top.reason or got.reason
+        if reason:
+            return self.refuse("cannot inspect git in %s: %s" % (shown(self.tree), reason))
+        dirty, ignored = got.data
+        self.check_changes(dirty)
+        self.check_ignored(ignored)
+
+    def check_changes(self, dirty):
+        if dirty:
+            return self.refuse("%s has %d uncommitted or untracked path(s): %s" % (
+                shown(self.tree), len(dirty),
+                ", ".join(CONTROL_RE.sub("?", line) for line in dirty[:NAMED_LIMIT])))
+        # status never looks at these, so an edit to one would go with the folder unseen
+        flagged = git_answer(["ls-files", "-v", "-z"], self.tree)
+        if flagged.reason:
+            return self.refuse("cannot inspect git in %s: %s" % (shown(self.tree), flagged.reason))
+        unseen = [line[2:] for line in flagged.data.split("\0")
+                  if line[:1].islower()      # assume-unchanged
+                  or (line[:1] == "S"        # skip-worktree; a sparse checkout leaves these absent
+                      and os.path.lexists(os.path.join(self.tree, line[2:])))]
+        if unseen:
+            return self.refuse("%s has %d file(s) git status is told not to check (assume-unchanged "
+                               "or skip-worktree): %s" % (
+                                   shown(self.tree), len(unseen),
+                                   ", ".join(plain(name) for name in unseen[:NAMED_LIMIT])))
+        self.ok("the worktree has no uncommitted or untracked files")
+
+    def check_ignored(self, ignored):
+        got = sort_ignored(self.tree, ignored)
+        if got.reason:
+            return self.refuse("cannot inspect git in %s: %s" % (shown(self.tree), got.reason))
+        self.ignored, unknown = got.data
+        if unknown:
+            return self.refuse(ignored_text(self.tree, unknown))
+        self.ok("every ignored file in the worktree can be rebuilt")
+
+    def check_processes(self):
+        cwds = self.ctx.probes.cwds()
+        if cwds is None:
+            return self.refuse("lsof could not be run, so ws cannot tell whether a process works "
+                               "in %s" % shown(self.tree))
+        # the caller's own session counts here: removing its folder would break it
+        busy = [pid for pid in sorted(cwds) if pid != os.getpid()
+                and (inside(cwds[pid], self.tree) or inside(lsof_path(cwds[pid]), self.tree))]
+        if not busy:
+            return self.ok("no process works in the worktree")
+        procs, own = self.ctx.probes.procs() or {}, self.ctx.own_pids()
+        for pid in busy[:NAMED_LIMIT]:
+            words = procs[pid].args.split() if pid in procs else []
+            self.refuse("process %d (%s) works in %s%s" % (
+                pid, plain(os.path.basename(words[0]), 40) if words else "?", shown(self.tree),
+                " (your own session; close it from the main checkout)" if pid in own else ""))
+        if len(busy) > NAMED_LIMIT:
+            self.refuse("%d more process(es) work in %s" % (len(busy) - NAMED_LIMIT,
+                                                            shown(self.tree)))
+
+    def check_contents(self):
+        """git removes an ignored folder whole, with any other worktree or queue inside it."""
+        for other in self.listed:
+            if other != self.entry and os.path.lexists(other.path) and inside(other.path, self.tree):
+                self.refuse("%s holds another worktree, %s; removing it would delete that one "
+                            "too" % (shown(self.tree), shown(other.path)))
+        if inside(self.ctx.q.path, self.tree):
+            self.refuse("%s holds the queue; ws close never removes it" % shown(self.tree))
+
+    def check_stashes(self):
+        got = git_answer(["stash", "list", "--format=%gs"], self.main)
+        if got.reason:
+            return self.refuse("cannot inspect git in %s: %s" % (shown(self.main), got.reason))
+        heads = ("WIP on %s:" % self.usable, "On %s:" % self.usable)
+        count = sum(1 for line in got.data.split("\n") if line.startswith(heads))
+        if count:
+            return self.refuse("%d stash(es) were made on %s; apply or drop them (git stash list)"
+                               % (count, self.usable))
+        self.ok("no stash was made on %s" % self.usable)
+
+    def default_branch(self):
+        """The branch origin/HEAD names, "" when it names none, None when git cannot say."""
+        done = run_git(["symbolic-ref", "-q", "refs/remotes/origin/HEAD"], self.main,
+                       env=git_env())
+        if done is None or done.returncode not in (0, 1):
+            return None
+        ref = done.stdout.decode("utf-8", "surrogateescape").strip()
+        prefix = "refs/remotes/origin/"
+        return ref[len(prefix):] if ref.startswith(prefix) else ""
+
+    def check_branch(self):
+        name = self.usable
+        for other in self.listed:
+            if other == self.entry or other.bare:
+                continue
+            if other.branch == name or (other.branch is None and branch_in_use(other.path) == name):
+                self.refuse("%s is checked out in %s, which %s does not record" % (
+                    name, shown(other.path), self.iid))
+        if name not in self.branches:
+            return self.ok("branch %s is already gone" % name)
+        default = self.default_branch()
+        if default is None:
+            return self.refuse("cannot inspect git in %s: origin/HEAD cannot be read" % (
+                shown(self.main)))
+        if name in ("main", "master", default):
+            return self.refuse("%s is the default branch; ws close never deletes it" % name)
+        self.tip = self.branches[name]
+
+    # -- the PR
+
+    def check_pr(self):
+        if not self.trees and not self.branch:
+            return
+        if self.refusals:
+            return self.skip("PR checks run only when the checks above pass")
+        if self.tree is None and self.tip is None:
+            return self.skip("PR checks are not needed: nothing is left to remove")
+        text = self.item.get("pr")
+        ref = parse_pr_ref(text)
+        if not text:
+            return self.refuse("no PR recorded; ws close removes a branch only after its PR is "
+                               "merged. Record it: ws set %s pr=URL" % self.iid)
+        if ref is None:
+            return self.refuse("pr %s is not one PR number or URL" % plain(text))
+        pr = self.view_pr(ref)
+        if pr is not None:
+            self.check_merge(pr)
+            self.check_stacked(pr)
+
+    def view_pr(self, ref):
+        got = run_gh(["pr", "view", ref.url or str(ref.number), "--json", VIEW_FIELDS], self.main,
+                     expect=dict)
+        pr = None if got.reason else parse_pr(got.data)
+        reason = got.reason or (GH_NOT_JSON if pr is None else None)
+        if not reason and not same_pr(ref, pr):
+            reason = "gh answered about another PR"
+        if reason:
+            self.refuse("cannot check PR %d: %s; nothing is removed without proof of the merge" % (
+                ref.number, reason))
+            return None
+        return pr
+
+    def check_merge(self, pr):
+        if pr.state != "merged":
+            why = {"open": "open", "draft": "open", "closed": "closed without a merge"}
+            return self.refuse("PR #%d is %s" % (pr.number, why.get(pr.state, "not merged")))
+        if not pr.head_oid:
+            return self.refuse("cannot check PR %d: gh named no head commit; nothing is removed "
+                               "without proof of the merge" % pr.number)
+        if self.tip is None:
+            return self.refuse("branch %s does not exist, so ws cannot compare it with the merged "
+                               "head of PR #%d" % (self.usable, pr.number))
+        if pr.head_oid != self.tip:
+            return self.refuse(self.moved_text(pr))
+        self.pr = pr.number
+        self.ok("PR #%d is merged, and its head %s is the tip of %s" % (
+            pr.number, pr.head_oid[:7], self.usable))
+
+    def moved_text(self, pr):
+        text = "%s is at %s; PR #%d was merged at %s." % (
+            self.usable, self.tip[:7], pr.number, pr.head_oid[:7])
+        if self.tree is None:
+            return "%s Compare the two commits in %s before you close again." % (
+                text, shown(self.main))
+        where = shlex.quote(self.tree)
+        return ("%s If the branch was only updated on GitHub: git -C %s fetch origin "
+                "pull/%d/head && git -C %s merge --ff-only FETCH_HEAD, then close again. If git "
+                "refuses the fast-forward, the branch holds commits the PR does not." % (
+                    text, where, pr.number, where))
+
+    def check_stacked(self, pr):
+        ref = parse_pr_ref(pr.url)
+        if ref is None or ref.repo is None:
+            return self.refuse("cannot check for stacked PRs: gh named no URL for the PR")
+        got = run_gh(["pr", "list", "-R", ref.repo, "--state", "open", "--base=" + self.usable,
+                      "--json", "number,url", "--limit", str(STACK_LIMIT)], self.main)
+        numbers = [e.get("number") if isinstance(e, dict) else None for e in got.data or []]
+        reason = got.reason or (GH_NOT_JSON if any(type(n) is not int for n in numbers) else None)
+        if reason:
+            return self.refuse("cannot check for stacked PRs: %s" % reason)
+        if numbers:
+            return self.refuse("open PR(s) %s are stacked on %s" % (
+                ", ".join("#%d" % n for n in numbers), self.usable))
+        self.ok("no open PR is stacked on %s" % self.usable)
+
+    # -- the plan and the act
+
+    def would_lines(self):
+        out = []
+        if self.claim is not None:
+            out.append("release claims/%s (held by %s)" % (self.iid, plain(self.claim.holder)))
+        if self.tree:
+            gone = named_paths(self.ignored)
+            if len(self.ignored) > NAMED_LIMIT:
+                gone += " and %d more" % (len(self.ignored) - NAMED_LIMIT)
+            out.append("remove worktree %s (git worktree remove%s)" % (
+                shown(self.tree), "; ignored paths deleted with it: " + gone if gone else ""))
+        if self.tip:
+            out.append("delete local branch %s at %s (the remote branch is not touched)" % (
+                self.usable, self.tip[:7]))
+        out.append("archive items/%s.md to archive/%s.md" % (self.iid, self.iid))
+        return ["would   " + line for line in out]
+
+    def recheck_ignored(self):
+        # git worktree remove deletes ignored files without a word, so look again right before it.
+        # A small window remains: a file written after this look and before git gets to it is lost.
+        got = worktree_status(self.tree)
+        if not got.reason:
+            got = sort_ignored(self.tree, got.data[1])
+        if got.reason:
+            die(3, "cannot inspect git in %s: %s; nothing was changed" % (shown(self.tree),
+                                                                         got.reason))
+        if got.data[1]:
+            die(3, "%s; nothing was changed" % ignored_text(self.tree, got.data[1]))
+
+    def remove_worktree(self):
+        self.recheck_ignored()
+        # the -c reaches the status git itself runs before it deletes; no timeout, because a
+        # git killed halfway through a removal leaves half a worktree
+        done = run_git(["-c", "status.showUntrackedFiles=normal", "worktree", "remove", self.tree],
+                       self.main, timeout=None, env=git_env())
+        if done is not None and done.returncode == 0:
+            return say(["worktree %s: removed" % shown(self.tree)])
+        why = "git could not be run" if done is None else first_line(done.stderr)
+        after = list_worktrees(self.main)
+        kept = not after.reason and any(same_dir(t.path, self.tree) for t in after.data)
+        die(3, "git worktree remove failed: %s; %s" % (why, "nothing was changed" if kept else
+            "part of %s may be gone, check it by hand" % shown(self.tree)))
+
+    def delete_branch(self):
+        # deletes only if the branch still points at the commit that was proven merged
+        done = run_git(["update-ref", "--no-deref", "-d", "refs/heads/" + self.usable, self.tip],
+                       self.main, env=git_env())
+        if done is None or done.returncode != 0:
+            why = "git could not be run" if done is None else first_line(done.stderr)
+            die(3, "%sbranch not deleted: %s; run ws close %s again" % (
+                "worktree removed; " if self.tree else "", why, self.iid))
+        run_git(["config", "--remove-section", "branch." + self.usable], self.main, env=git_env())
+        say(["branch %s: deleted (was %s)" % (self.usable, self.tip[:7])])
+
+    def closed_text(self):
+        parts = []
+        if self.trees:
+            parts.append(("removed worktree %s" if self.tree else "worktree %s already gone")
+                         % self.trees[0])
+        if self.branch:
+            parts.append("deleted branch %s (was %s)" % (self.usable, self.tip[:7]) if self.tip
+                         else "branch %s already gone" % self.usable)
+        text = "closed: " + (", ".join(parts) or "no worktree or branch recorded")
+        return text + ("; PR #%d merged" % self.pr if self.pr else "")
+
+    def apply(self):
+        """git first: the item is the only record of the worktree and branch until they are gone."""
+        if self.tree:
+            self.remove_worktree()
+        if self.tip:
+            self.delete_branch()
+        ctx, iid = self.ctx, self.iid
+        if self.claim is not None:
+            text, _ = release_allowed(ctx, ctx.args, self.claim, self.item)
+            self.item.append_log(ctx.me, text)
+            ctx.step(0, "claims/%s: released" % iid, lambda: remove_claim(ctx.q.path, iid))
+        self.item.append_log(ctx.me, self.closed_text())
+        add_archive_step(ctx, iid)
+
+
+def say(lines):
+    """Printed at once, so that what was already done is on screen before any later error."""
+    sys.stdout.write("\n".join(lines) + "\n")
+    sys.stdout.flush()
+
+
+def act_close(ctx):
+    iid, apply = ctx.args.id, ctx.args.apply
+    if not apply:
+        ctx.board_mode = "none"
+    if (ID_RE.fullmatch(iid) and iid not in ctx.items and iid in ctx.archived
+            and is_regular(ctx.q.p("archive", iid + ".md"))):
+        ctx.out.append("%s is already closed (archive/%s.md); nothing to do" % (iid, iid))
+        return
+    close = Close(ctx, iid, get_item(ctx, iid))
+    close.run()
+    report = ["ws close %s%s: %s" % (iid, "" if apply else " (dry run)", ctx.q.path)] + close.lines
+    if close.refusals:
+        end = ("refused: %d reason(s); nothing %s. To archive and leave the worktree and branch "
+               "alone: ws archive %s --as %s" % (
+                   close.refusals, "changed" if apply else "would change", iid, ctx.me))
+        if apply:
+            say(report)
+            die(3, end)
+        ctx.out.extend(report + [end])
+        ctx.exit_code = 1
+    elif apply:
+        say(report)
+        close.apply()
+    else:
+        ctx.out.extend(report + close.would_lines())
+        ctx.out.append("dry run: nothing changed. To do it: ws close %s --apply --as %s" % (
+            iid, ctx.me))
 
 
 # ---------------------------------------------------------------- init, where
@@ -2974,6 +3607,12 @@ def setup_ids(p):
     p.add_argument("ids", nargs="+", metavar="ID")
 
 
+def setup_close(p):
+    p.add_argument("--apply", action="store_true",
+                   help="do it; without it, only print what would happen")
+    p.add_argument("id", metavar="ID")
+
+
 def setup_status(p):
     p.add_argument("--json", action="store_true", help="print one JSON object with every row")
     p.add_argument("--all", action="store_true",
@@ -3029,6 +3668,9 @@ COMMANDS = [
     Command("check", "report inconsistencies (read-only)", None, read_cmd(act_check)),
     Command("board", "regenerate the board table", None,
             write_cmd(act_board, ident=False, board="report")),
+    Command("close", "close a finished item: remove its own worktree and local branch once its "
+            "PR is merged, release its claim, archive it (dry run unless --apply)", setup_close,
+            write_cmd(act_close)),
     Command("archive", "move finished items to archive/", setup_ids, write_cmd(act_archive)),
     Command("adopt", "import a hand-kept queue (dry run unless --apply)", setup_adopt,
             write_cmd(act_adopt, ident=lambda a: a.apply, guard=False, board="none")),

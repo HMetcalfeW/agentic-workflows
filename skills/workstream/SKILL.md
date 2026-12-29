@@ -135,12 +135,25 @@ ws state alpha merged -m "PR #70 merged into main at <merge SHA>" --next "Apply 
 ws state alpha done -m "Applied <local revision>, includes <merge SHA>. Verified with <command and result>" --as claude-a
 ```
 
-Archiving is a separate, explicit step after the claim is gone:
+Then close the item. `ws close` removes the item's own worktree and local branch, releases a
+leftover claim and archives the item. It is a dry run until you add `--apply`:
 
 ```
-ws check
-ws archive alpha --as claude-a
+ws close alpha --as claude-a
+ws close alpha --apply --as claude-a
 ```
+
+- It acts only when the item is finished, its PR is merged, the branch tip is the merged PR head,
+  the worktree has no changes, untracked files or stashes, it holds no ignored file that `ws` does
+  not know to be rebuildable (a local config file or saved notes would be deleted for good), no
+  process works in it, no open PR is stacked on the branch, and no other open item records them.
+  Otherwise it changes nothing and prints every reason.
+- Do what a refusal says, then run it again. Never reach for `git worktree remove --force` or
+  `git branch -D` instead. If a reason cannot be cleared, leave the worktree and tell the owner.
+- Run it from the main checkout, not from inside the worktree it removes. A second run after a
+  failure picks up where the first stopped.
+- It never touches the remote branch or anything the item does not record. `ws archive alpha`
+  still archives an item and leaves its worktree and branch alone.
 
 ## 5. When a claim blocks you
 
@@ -178,4 +191,6 @@ ws takeover alpha --force --reason "owner confirmed the session is closed" --as 
   `<git common dir>/info/exclude` on `ws init`), refuses to write through symlinks in the queue
   (the queue path itself is resolved, so a symlinked queue folder is followed to its target, which
   must itself be named `.workstreams`), reads no file a flag names, and runs only `git`, `gh`
-  (`pr list` only), `ps` and `lsof`. Do not work around a refusal by editing files.
+  (`pr view` and `pr list`), `ps` and `lsof`. The one exception is `ws close --apply`, which also
+  removes the one worktree and deletes the one local branch its item records, after the checks
+  above; it refuses a worktree that holds ignored files it does not know to be rebuildable. Do not work around a refusal by editing files.

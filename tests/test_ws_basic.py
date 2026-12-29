@@ -9,7 +9,8 @@ import wsfixture
 from wsfixture import WsCase, item_text
 
 COMMANDS = ["init", "where", "new", "claim", "heartbeat", "state", "set", "next", "log", "handover",
-            "release", "takeover", "ready", "list", "show", "check", "board", "archive", "adopt"]
+            "release", "takeover", "status", "ready", "list", "show", "check", "board", "close",
+            "archive", "adopt"]
 
 
 class CliTests(WsCase):
