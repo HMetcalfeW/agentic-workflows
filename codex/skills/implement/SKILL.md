@@ -107,9 +107,10 @@ deferrals with Hunter's decision. Carry the updated diff into PR review.
   playbook's fix check on the fix diff, then rescore the complete PR diff once on the new head.
   The latest full score is the one that counts. Carry it and rescore only as the playbook's
   definition of done says. Stop when a first score with no finding misses the repo's bar, when any
-  later full score misses it, or when a fourth full score would be needed, and bring Hunter the
-  open findings with a recommendation. Where the repo names no bar, the bar is a score above 85
-  out of 100 with no finding open.
+  later full score misses it, when three fix checks in a row leave a finding open, or when a fourth
+  full score would be needed, and bring Hunter the open findings with a recommendation. Where the
+  repo names no bar, the bar is a score above 85 out of 100. An open finding does not lower the
+  score; it blocks the merge until it is closed.
 5. Post the score in a PR comment, and each carried score in its own, as that definition says.
 6. Where the playbook's merging rule applies, mark the PR ready and merge it yourself, from the
   main session, once every merge condition holds. Otherwise have the authorized maintainer

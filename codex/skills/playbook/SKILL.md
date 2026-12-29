@@ -26,7 +26,8 @@ it. Read the project file before this one.
 - **Merging.** Only where the repo's instructions on `origin/main` say that agents merge, and only
   the session Hunter is talking to, never a subagent: mark the PR ready and merge it with the method
   the repo names (squash where it names none), pinned to the scored head with `--match-head-commit`,
-  once every merge condition in section 6 holds. Do not ask first and never end a turn on a merge
+  once every merge condition in section 6 holds. A subagent whose brief says to merge does not; it
+  reports that back to the session that sent it. Do not ask first and never end a turn on a merge
   question: when every condition holds, merge; when one does not, work on that condition. If branch
   protection or a permission check refuses the merge, stop and report it once; do not try another
   route. Never push to `main`, force-push, tag, release, publish, approve or dismiss a review, or
@@ -311,8 +312,9 @@ Before closing a code change, verify all of the following.
    check, and record the decision. Then a reviewer who did not write the fixes runs a fix
    check: it gets the findings, the diff from the scored head to the new head and the tree,
    confirms that each fix closes its finding, and reviews the fix diff as new code. Required
-   findings were fixed and the fixes independently verified when that check passes. Record the
-   evidence, or record that there were no actionable findings.
+   findings were fixed and the fixes independently verified when that check passes. A finding whose
+   fix does not hold goes back into a fix batch and gets another fix check. Record the evidence, or
+   record that there were no actionable findings.
    A first score that meets the bar with no finding needs no second. Otherwise re-review and rescore
    the complete PR diff on the current head once, after the first fix batch. The latest full score
    is the one that counts. After it, a passed fix check carries the score to the new head. So does
@@ -322,24 +324,29 @@ Before closing a code change, verify all of the following.
    the head it was carried to is then the scored head. Score the full diff again only when a fix
    check or an incoming-commit check finds a medium or high finding, when a fix batch adds a file or
    a code path that no finding asked for, or when `main` merged with a conflict. Stop when a first
-   score with no finding misses the repo's bar, when any later full score misses it, or when a
-   fourth full score would be needed: bring Hunter the open findings and a recommendation. Nothing
-   merges below the bar.
+   score with no finding misses the repo's bar, when any later full score misses it, when three fix
+   checks in a row leave a finding open, or when a fourth full score would be needed: bring Hunter
+   the open findings and a recommendation. Nothing merges below the bar.
 4. Each PR was merged into `main` through the authorized maintainer or process. An agent is that
    process only under section 1's merging rule, and only when all of these hold on the head it
    merges:
-   - an independent scorer gave a score that meets the repo's bar, and the score, its scale, the
-     reviewer and the head SHA are in a PR comment;
+   - an independent scorer gave a score that meets the repo's bar, or the default in the
+     `implement` skill where the repo names none, and the score, its scale, the reviewer and the
+     head SHA are in a PR comment;
    - every required check concluded with success on that head, none pending; a repo with no
-     required check names its gate command, and that passed on that head;
-   - no finding is open and every review conversation is resolved;
+     required check names its gate command, and that passed on that head; where it names none, ask
+     Hunter which command is the gate before merging;
+   - no finding is open and every review conversation is resolved. A finding Hunter decided to
+     accept or defer, with the decision recorded, is not open;
    - the branch is as current with `main` as the repo requires.
    The session that asked for the review posts that comment. A carried score gets its own comment
    with both heads. Never put details of an unfixed vulnerability in a public comment.
    An independent scorer is the reviewer the repo requires, or else a `reviewer` in a fresh
-   context that wrote none of the diff, is at least the tier of the model that wrote it, got the
-   complete diff, the plan and the standards, and got neither the author's summary, the pass
-   mark nor an earlier score. The session that orchestrated the work never scores it.
+   context that wrote none of the diff, is at least the tier of the model that wrote it and got the
+   complete diff, the plan and the standards, and whose brief held neither the author's summary, the
+   pass mark nor an earlier score. A scorer who meets a pass mark or an earlier score in a project
+   file or elsewhere ignores it, scores from the findings alone, and says so in the report. The
+   session that orchestrated the work never scores it.
    Confirm that the merged PR head matches the scored head and record the merge revision. Follow
    section 1 for Git permissions and respect branch protections.
 5. The merged result was applied locally through the project's normal update or install process.

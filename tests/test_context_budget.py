@@ -433,7 +433,7 @@ class GlobalRulesTests(unittest.TestCase):
         rules = prose(read("claude/CLAUDE.md"))
         for rule in ("GNU `timeout` is available through coreutils, other tools are BSD.",
                      "`git worktree add`; `wt` exists only in Hunter's interactive shell",
-                     "This file changes only through a PR in agent-workflows that Hunter merges."):
+                     "This file changes only through a PR in agentic-workflows that Hunter merges."):
             with self.subTest(rule=rule):
                 self.assertIn(rule, rules)
         self.assertNotIn("(`wt <branch>`)", rules)
