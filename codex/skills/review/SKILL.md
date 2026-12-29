@@ -94,7 +94,8 @@ Merge the reports. Dedupe findings two verifiers reported. Order by severity, th
 7. what was checked and found fine.
 
 If Hunter asked for PR comments, post each finding as an inline comment at its `path:line` with
-`gh api`, after showing the list. Otherwise do not post anything.
+`gh api`, after showing the list. Otherwise do not post anything. The one exception is the
+playbook's PR score comment in a repo Hunter owns.
 
 ## 4. Report
 

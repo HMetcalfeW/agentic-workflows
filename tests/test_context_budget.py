@@ -421,14 +421,10 @@ class GlobalRulesTests(unittest.TestCase):
             with self.subTest(rule=rule):
                 self.assertIn(rule, replies)
 
-    def test_git_rule_contributes_without_asking_and_merges_by_opt_in(self):
+    def test_git_rule_contributes_without_asking(self):
         rules = prose(read("claude/CLAUDE.md"))
         for rule in ("in a repo Hunter owns (not a fork, PR base is its own `main`)",
-                     "Elsewhere, or when you cannot sign or push, stage the work",
-                     "merge it only where that repo's instructions say agents merge, only from "
-                     "the session Hunter is talking to",
-                     "pinned to the scored head",
-                     "use `--admin` unless Hunter names the PR"):
+                     "Elsewhere, or when you cannot sign or push, stage the work"):
             with self.subTest(rule=rule):
                 self.assertIn(rule, rules)
         self.assertNotIn("By default, don't run `git commit` or `git push`", rules)

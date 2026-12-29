@@ -98,22 +98,24 @@ deferrals with Hunter's decision. Carry the updated diff into PR review.
   out of its brief. This step ends when CI has finished. The delivery does not: scoring, merging and
   closing stay with the main session.
 4. Once the PR is open, use the review skill and the repo's reviewer requirements to get an
-  independent numeric score for the complete PR diff on its current head. Fix every finding in
-  one batch, low ones included, and rerun the affected gates. Have a reviewer who did not write
-  the fixes run the playbook's fix check on the fix diff. Then get the second and final full
-  score on the new head. After that, follow the playbook's definition of done: a passed fix
-  check or a clean update from `main` carries the score, and only the cases it lists need a
-  full rescore. Stop after two full scores that miss the repo's bar and bring Hunter the open
-  findings with a recommendation. Where the repo names no bar, the bar is a score above 85 out
-  of 100 with no finding open.
-5. Where the playbook's merging rule applies, mark the PR ready and merge it yourself, from the
+  independent numeric score for the complete PR diff on its current head. A first score that meets
+  the bar with no finding needs no second. Otherwise fix every finding in one batch, low ones
+  included, rerun the affected gates, have a reviewer who did not write the fixes run the
+  playbook's fix check on the fix diff, then rescore the complete PR diff once on the new head.
+  The latest full score is the one that counts. Carry it and rescore only as the playbook's
+  definition of done says. Stop when a first score with no finding misses the repo's bar, when any
+  later full score misses it, or when a fourth full score would be needed, and bring Hunter the
+  open findings with a recommendation. Where the repo names no bar, the bar is a score above 85
+  out of 100 with no finding open.
+5. Post the score in a PR comment, and each carried score in its own, as that definition says.
+6. Where the playbook's merging rule applies, mark the PR ready and merge it yourself, from the
   main session, once every merge condition holds. Otherwise have the authorized maintainer
   merge it. Verify the merge, then apply the merged result locally using the project's normal
   procedure when authorized. Verify the applied revision. Follow the playbook's definition of
   done and record the evidence through `ws` when the repo has a queue.
-6. Continue authorized work and hand off any step that requires another actor. Identify the pending
+7. Continue authorized work and hand off any step that requires another actor. Identify the pending
   step and its owner in the handoff. Follow the same delivery checks when resuming after handoff.
-7. Last, once the delivery meets the playbook's definition of done, close the item through the
+8. Last, once the delivery meets the playbook's definition of done, close the item through the
   workstream skill when the repo has a queue.
 
 ## 7. Handoff

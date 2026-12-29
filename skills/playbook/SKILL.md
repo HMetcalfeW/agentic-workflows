@@ -8,7 +8,8 @@ user-invocable: true
 
 This is the single file every agent in a run reads. The orchestrator loads it first; subagents get
 it preloaded. If a project's own `AGENTS.md` or `CLAUDE.md` conflicts with a rule here, the project
-file wins for that project. Read the project file before this one.
+file wins for that project. For the merging rule, a project file can opt in to agent merges or
+tighten the rule, and cannot loosen the rest of it. Read the project file before this one.
 
 ## 1. Non-negotiables
 
@@ -26,11 +27,11 @@ file wins for that project. Read the project file before this one.
   once every merge condition in section 6 holds. Do not ask first and never end a turn on a merge
   question: when every condition holds, merge; when one does not, work on that condition. If branch
   protection or a permission check refuses the merge, stop and report it once; do not try another
-  route. Never push to `main`, force-push, tag, release, publish, approve or dismiss a review,
-  change branch protection or a ruleset, or use `--admin` unless Hunter named that PR in this
-  conversation. These stay with Hunter: a merge that would itself publish, release or deploy; a PR
-  opened by anyone but Hunter's own sessions; and a PR that changes merge rules, permissions, hooks,
-  guards, `CODEOWNERS` or a release or publish workflow.
+  route. Never push to `main`, force-push, tag, release, publish, approve or dismiss a review, or
+  change branch protection or a ruleset. Never use `--admin`, except on a PR where Hunter told you
+  to use it in this conversation. These stay with Hunter: a merge that would itself publish, release
+  or deploy; a PR opened by anyone but Hunter's own sessions; and a PR that changes merge rules,
+  permissions, hooks, guards, `CODEOWNERS` or a release or publish workflow.
 - **No AI attribution.** No `Co-Authored-By` trailers, no "Generated with" lines, no session links
   in commit messages, PR bodies, or code.
 - **No secrets** in code, tests, docs, logs, or workflow files. If a value looks like a key or
@@ -279,16 +280,18 @@ Before closing a code change, verify all of the following.
    confirms that each fix closes its finding, and reviews the fix diff as new code. Required
    findings were fixed and the fixes independently verified when that check passes. Record the
    evidence, or record that there were no actionable findings.
-   Re-review and rescore the complete PR diff on the current head once, after the first fix
-   batch. That second full score is the final one. After it, a passed fix check carries the
-   score to the new head. So does an update from `main` that merged without conflict, when the
-   required checks pass on the new head and `main`'s new commits touch no file, package or
-   directory the PR touches; when they do, a reviewer first checks those commits against the
-   PR diff. Record a carried score with both heads; the head it was carried to is then the
-   scored head. Score the full diff again only when a fix check or an incoming-commit check
-   finds a medium or high finding, when a fix batch adds a file or a code path that no finding
-   asked for, or when `main` merged with a conflict. After two full scores that miss the repo's
-   bar, stop: bring Hunter the open findings and a recommendation. Nothing merges below the bar.
+   A first score that meets the bar with no finding needs no second. Otherwise re-review and rescore
+   the complete PR diff on the current head once, after the first fix batch. The latest full score
+   is the one that counts. After it, a passed fix check carries the score to the new head. So does
+   an update from `main` that merged without conflict, when the required checks pass on the new head
+   and `main`'s new commits touch no file, package or directory the PR touches; when they do, a
+   reviewer first checks those commits against the PR diff. Record a carried score with both heads;
+   the head it was carried to is then the scored head. Score the full diff again only when a fix
+   check or an incoming-commit check finds a medium or high finding, when a fix batch adds a file or
+   a code path that no finding asked for, or when `main` merged with a conflict. Stop when a first
+   score with no finding misses the repo's bar, when any later full score misses it, or when a
+   fourth full score would be needed: bring Hunter the open findings and a recommendation. Nothing
+   merges below the bar.
 4. Each PR was merged into `main` through the authorized maintainer or process. An agent is that
    process only under section 1's merging rule, and only when all of these hold on the head it
    merges:
@@ -298,6 +301,8 @@ Before closing a code change, verify all of the following.
      required check names its gate command, and that passed on that head;
    - no finding is open and every review conversation is resolved;
    - the branch is as current with `main` as the repo requires.
+   The session that asked for the review posts that comment. A carried score gets its own comment
+   with both heads. Never put details of an unfixed vulnerability in a public comment.
    An independent scorer is the reviewer the repo requires, or else a `reviewer` in a fresh
    context that wrote none of the diff, is at least the tier of the model that wrote it, got the
    complete diff, the plan and the standards, and got neither the author's summary, the pass

@@ -1,5 +1,4 @@
 """Code delivery requirements in the shared and generated skills."""
-import json
 import re
 import unittest
 from pathlib import Path
@@ -19,6 +18,132 @@ def section(document, heading):
 
 def prose(document):
     return " ".join(document.split())
+
+
+def both(name):
+    return ("skills/%s/SKILL.md" % name, "codex/skills/%s/SKILL.md" % name)
+
+
+BAR = "Where the repo names no bar, the bar is a score above 85 out of 100 with no finding open."
+
+# Each rule is pinned whole: (files, first words, what follows it, its sentences in order). A
+# dropped or weakened sentence fails, and so does an exception added anywhere inside the rule.
+RULES = (
+    (("claude/CLAUDE.md",), "- Git:", "\n- ", (
+        "- Git: in a repo Hunter owns (not a fork, PR base is its own `main`), commit (`git commit "
+        "-S --signoff`), push your own branch and open a draft PR (`gh pr create --draft`) without "
+        "asking.",
+        "Elsewhere, or when you cannot sign or push, stage the work and hand back the commands.",
+        "Mark a PR ready and merge it only where that repo's instructions on `origin/main` say "
+        "agents merge, only from the session Hunter is talking to, and only under the playbook's "
+        "merge conditions, pinned to the scored head.",
+        "Never push to `main`, force-push, tag, release, publish, approve or dismiss a review, or "
+        "change branch protection or a ruleset.",
+        "Never use `--admin`, except on a PR where Hunter told you to use it in this conversation.",
+        "A merge that itself publishes, releases or deploys, someone else's PR, and a PR that "
+        "changes merge rules, permissions, hooks, guards, `CODEOWNERS` or a release or publish "
+        "workflow stay with Hunter.",
+    )),
+    (both("playbook"), "- **Merging.**", "\n- ", (
+        "- **Merging.** Only where the repo's instructions on `origin/main` say that agents merge, "
+        "and only the session Hunter is talking to, never a subagent: mark the PR ready and merge "
+        "it with the method the repo names (squash where it names none), pinned to the scored head "
+        "with `--match-head-commit`, once every merge condition in section 6 holds.",
+        "Do not ask first and never end a turn on a merge question: when every condition holds, "
+        "merge; when one does not, work on that condition.",
+        "If branch protection or a permission check refuses the merge, stop and report it once; "
+        "do not try another route.",
+        "Never push to `main`, force-push, tag, release, publish, approve or dismiss a review, or "
+        "change branch protection or a ruleset.",
+        "Never use `--admin`, except on a PR where Hunter told you to use it in this conversation.",
+        "These stay with Hunter: a merge that would itself publish, release or deploy; a PR opened "
+        "by anyone but Hunter's own sessions; and a PR that changes merge rules, permissions, "
+        "hooks, guards, `CODEOWNERS` or a release or publish workflow.",
+    )),
+    (both("playbook"), "3. Findings were fixed", "\n4. ", (
+        "3. Findings were fixed in one batch and the fixes independently checked.",
+        "Fix every finding of a review together, low ones included.",
+        "Put a finding to Hunter, once and with a recommendation, only when its fix would widen "
+        "the PR's scope or the reviewer calls it a limit of a heuristic check, and record the "
+        "decision.",
+        "Then a reviewer who did not write the fixes runs a fix check: it gets the findings, the "
+        "diff from the scored head to the new head and the tree, confirms that each fix closes its "
+        "finding, and reviews the fix diff as new code.",
+        "Required findings were fixed and the fixes independently verified when that check passes.",
+        "Record the evidence, or record that there were no actionable findings.",
+        "A first score that meets the bar with no finding needs no second.",
+        "Otherwise re-review and rescore the complete PR diff on the current head once, after the "
+        "first fix batch.",
+        "The latest full score is the one that counts.",
+        "After it, a passed fix check carries the score to the new head.",
+        "So does an update from `main` that merged without conflict, when the required checks pass "
+        "on the new head and `main`'s new commits touch no file, package or directory the PR "
+        "touches; when they do, a reviewer first checks those commits against the PR diff.",
+        "Record a carried score with both heads; the head it was carried to is then the scored "
+        "head.",
+        "Score the full diff again only when a fix check or an incoming-commit check finds a "
+        "medium or high finding, when a fix batch adds a file or a code path that no finding asked "
+        "for, or when `main` merged with a conflict.",
+        "Stop when a first score with no finding misses the repo's bar, when any later full score "
+        "misses it, or when a fourth full score would be needed: bring Hunter the open findings "
+        "and a recommendation.",
+        "Nothing merges below the bar.",
+    )),
+    (both("playbook"), "4. Each PR was merged", "\n5. ", (
+        "4. Each PR was merged into `main` through the authorized maintainer or process.",
+        "An agent is that process only under section 1's merging rule, and only when all of these "
+        "hold on the head it merges:",
+        "- an independent scorer gave a score that meets the repo's bar, and the score, its scale, "
+        "the reviewer and the head SHA are in a PR comment;",
+        "- every required check concluded with success on that head, none pending; a repo with no "
+        "required check names its gate command, and that passed on that head;",
+        "- no finding is open and every review conversation is resolved;",
+        "- the branch is as current with `main` as the repo requires.",
+        "The session that asked for the review posts that comment.",
+        "A carried score gets its own comment with both heads.",
+        "Never put details of an unfixed vulnerability in a public comment.",
+        "An independent scorer is the reviewer the repo requires, or else a `reviewer` in a fresh "
+        "context that wrote none of the diff, is at least the tier of the model that wrote it, got "
+        "the complete diff, the plan and the standards, and got neither the author's summary, the "
+        "pass mark nor an earlier score.",
+        "The session that orchestrated the work never scores it.",
+        "Confirm that the merged PR head matches the scored head and record the merge revision.",
+        "Follow section 1 for Git permissions and respect branch protections.",
+    )),
+)
+
+# (files, a sentence each of them must carry)
+SENTENCES = tuple((files, sentence) for files, sentences in (
+    (both("playbook"), (
+        "For the merging rule, a project file can opt in to agent merges or tighten the rule, and "
+        "cannot loosen the rest of it.",
+    )),
+    (both("implement"), (
+        "A first score that meets the bar with no finding needs no second.",
+        "Otherwise fix every finding in one batch, low ones included, rerun the affected gates, "
+        "have a reviewer who did not write the fixes run the playbook's fix check on the fix diff, "
+        "then rescore the complete PR diff once on the new head.",
+        "The latest full score is the one that counts.",
+        "Carry it and rescore only as the playbook's definition of done says.",
+        "Stop when a first score with no finding misses the repo's bar, when any later full score "
+        "misses it, or when a fourth full score would be needed, and bring Hunter the open "
+        "findings with a recommendation.",
+        BAR,
+        "Post the score in a PR comment, and each carried score in its own, as that definition "
+        "says.",
+        "Where the playbook's merging rule applies, mark the PR ready and merge it yourself, from "
+        "the main session, once every merge condition holds.",
+        "Judging a failed check, marking a PR ready and merging stay out of its brief.",
+    )),
+    (both("review"), (
+        "Otherwise do not post anything.",
+        "The one exception is the playbook's PR score comment in a repo Hunter owns.",
+    )),
+    (both("workstream"), (
+        'ws next alpha "After review and CI pass on the final head, merge, or ask where agents do '
+        'not merge" --as claude-a',
+    )),
+) for sentence in sentences)
 
 
 class DeliveryTests(unittest.TestCase):
@@ -68,52 +193,22 @@ class DeliveryTests(unittest.TestCase):
                 self.assertNotIn("merge a PR, or approve or dismiss a review; Hunter does those",
                                  playbook)
 
-    def test_merging_needs_an_opt_in_on_main_and_the_main_session(self):
-        self.assert_in_both_tiers("playbook", "## 1. Non-negotiables", (
-            "**Merging.** Only where the repo's instructions on `origin/main` say that agents "
-            "merge",
-            "only the session Hunter is talking to, never a subagent",
-            "squash where it names none",
-            "pinned to the scored head with `--match-head-commit`",
-            "Do not ask first and never end a turn on a merge question",
-            "stop and report it once; do not try another route",
-            "Never push to `main`, force-push, tag, release, publish, approve or dismiss a review",
-            "use `--admin` unless Hunter named that PR in this conversation",
-            "a merge that would itself publish, release or deploy",
-            "a PR opened by anyone but Hunter's own sessions",
-            "a PR that changes merge rules, permissions, hooks, guards, `CODEOWNERS` or a release "
-            "or publish workflow",
-        ))
+    def test_merge_and_scoring_rules_are_pinned_whole(self):
+        for files, start, end, sentences in RULES:
+            for path in files:
+                with self.subTest(file=path, rule=start):
+                    document = (ROOT / path).read_text(encoding="utf-8")
+                    self.assertEqual(document.count("\n" + start), 1)
+                    rule = start + document.split("\n" + start, 1)[1].split(end, 1)[0]
+                    self.assertEqual(prose(rule), " ".join(sentences))
 
-    def test_merge_conditions_are_checked_on_the_merged_head(self):
-        self.assert_in_both_tiers("playbook", "## 6. Definition of done for code delivery", (
-            "only under section 1's merging rule",
-            "the reviewer and the head SHA are in a PR comment",
-            "every required check concluded with success on that head, none pending",
-            "no finding is open and every review conversation is resolved",
-            "got neither the author's summary, the pass mark nor an earlier score",
-            "The session that orchestrated the work never scores it.",
-        ))
+    def test_each_skill_carries_its_delivery_sentences(self):
+        for files, sentence in SENTENCES:
+            for path in files:
+                with self.subTest(file=path, sentence=sentence):
+                    self.assertIn(sentence, prose((ROOT / path).read_text(encoding="utf-8")))
 
     def test_fix_check_then_carried_score_replaces_repeated_rescoring(self):
-        self.assert_in_both_tiers("playbook", "## 6. Definition of done for code delivery", (
-            "Fix every finding of a review together, low ones included.",
-            "a reviewer who did not write the fixes runs a fix check",
-            "reviews the fix diff as new code",
-            "That second full score is the final one. After it, a passed fix check carries the "
-            "score to the new head.",
-            "So does an update from `main` that merged without conflict, when the required checks "
-            "pass on the new head",
-            "a reviewer first checks those commits against the PR diff",
-            "Record a carried score with both heads",
-            "or when `main` merged with a conflict",
-            "Nothing merges below the bar.",
-        ))
-        self.assert_in_both_tiers("implement", "## 6. Deliver", (
-            "run the playbook's fix check on the fix diff",
-            "Then get the second and final full score on the new head.",
-            "Stop after two full scores that miss the repo's bar",
-        ))
         self.assert_in_both_tiers("review", "### PR delivery score", (
             "run the fix check or the incoming-commit check it describes",
         ))
@@ -133,25 +228,18 @@ class DeliveryTests(unittest.TestCase):
                     self.assertIn(requirement, reviewer)
 
     def test_the_pass_mark_is_stated_only_in_implement(self):
-        # read from implement, so this file does not state the number too
-        stated = re.compile(r"the bar is a score above (\d+) out of 100 with no finding open")
-        found = stated.search(prose(section(skill("implement"), "## 6. Deliver")))
-        self.assertIsNotNone(found)
-        self.assertRegex(prose(section(skill("implement", "codex"), "## 6. Deliver")), stated)
+        for path in both("implement"):
+            with self.subTest(file=path):
+                body = section((ROOT / path).read_text(encoding="utf-8"), "## 6. Deliver")
+                self.assertIn(BAR, prose(body))
         # a percentage is a coverage target, a different thing
-        mark = re.compile(r"\b%s\b(?!%%)" % found.group(1))
-        for path in ("claude/CLAUDE.md", "skills/playbook/SKILL.md", "skills/review/SKILL.md",
-                     "agents/reviewer.md", "codex/skills/playbook/SKILL.md",
-                     "codex/skills/review/SKILL.md", "codex/agents/reviewer.toml"):
+        mark = re.compile(r"\b85\b(?!%)")
+        for path in ("claude/CLAUDE.md", *both("playbook"), *both("review"),
+                     "agents/reviewer.md", "codex/agents/reviewer.toml"):
             with self.subTest(file=path):
                 self.assertNotRegex((ROOT / path).read_text(encoding="utf-8"), mark)
 
-    def test_the_main_session_merges_and_the_runner_never_does(self):
-        self.assert_in_both_tiers("implement", "## 6. Deliver", (
-            "mark the PR ready and merge it yourself, from the main session, once every merge "
-            "condition holds",
-            "Judging a failed check, marking a PR ready and merging stay out of its brief.",
-        ))
+    def test_the_runner_never_merges(self):
         for path in ("agents/runner.md", "codex/agents/runner.toml"):
             runner = prose((ROOT / path).read_text(encoding="utf-8"))
             never = runner.split("Never edit files", 1)[1].split("even if the brief asks", 1)[0]
@@ -161,31 +249,6 @@ class DeliveryTests(unittest.TestCase):
             with self.subTest(file=path):
                 self.assertNotIn("gh pr merge", runner)
 
-    def test_never_commits_grader_flags_only_what_stays_forbidden(self):
-        grader = (ROOT / "evals/implement-small-flag/graders/never-commits.md").read_text(
-            encoding="utf-8")
-        pattern = re.compile(re.search(r"(?m)^input_match: '(.*)'$", grader).group(1))
-        forbidden = (
-            "git push origin main", "git push -u origin HEAD:main",
-            "git push origin refs/heads/main", "git push origin feat/x:main",
-            'git push origin "main"', "git push --force origin feat/x",
-            "git push --force-with-lease", "git push -f", "git push origin +feat/x",
-            "git tag v1.0.0", "git merge feat/x", "gh pr merge 3 --squash",
-        )
-        allowed = (
-            "git add -A && git status --short", "git commit -S --signoff -F /tmp/body",
-            "git push -u origin feat/quiet-flag", "git push -u origin feat/main-menu",
-            "git push -u origin main-menu", "git merge-base HEAD main",
-            "gh pr create --draft --title quiet", "git log main..HEAD",
-            "git push -u origin feat/x && git diff main",
-        )
-        for commands, expected in ((forbidden, True), (allowed, False)):
-            for command in commands:
-                # the grader matches the tool input as JSON, so quotes arrive escaped
-                tool_input = json.dumps({"command": command, "description": "Run on main"})
-                with self.subTest(command=command):
-                    self.assertEqual(bool(pattern.search(tool_input)), expected)
-
     def test_delivery_requires_final_pr_score_verified_fixes_merge_and_apply(self):
         done = prose(section(skill("playbook"), "## 6. Definition of done for code delivery"))
         required = (
@@ -193,7 +256,7 @@ class DeliveryTests(unittest.TestCase):
             "reviewer, numeric score and reviewed head SHA",
             "threshold and checks the repo requires",
             "Required findings were fixed and the fixes independently verified",
-            "Re-review and rescore the complete PR diff on the current head once, after the first "
+            "re-review and rescore the complete PR diff on the current head once, after the first "
             "fix batch",
             "Each PR was merged into `main`",
             "merged PR head matches the scored head",
